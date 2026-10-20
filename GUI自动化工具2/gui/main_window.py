@@ -587,8 +587,13 @@ class AutomationGUI:
         self.tree_script_map = {}
 
         # 参数配置面板
-        self.params_frame = ttk.LabelFrame(middle_frame, text="参数配置", padding="8")
-        self.params_frame.pack(fill=tk.X, pady=(0, 10))
+        # params_host 是外层容器：选中分类节点时要在参数面板**上方**插入
+        # 「分类级输出目录」一行，而 params_frame 内部混用 pack/grid，
+        # 无法直接在其中插入，故用外层容器承载。
+        self.params_host = ttk.Frame(middle_frame)
+        self.params_host.pack(fill=tk.X, pady=(0, 10))
+        self.params_frame = ttk.LabelFrame(self.params_host, text="参数配置", padding="8")
+        self.params_frame.pack(fill=tk.X)
 
         # 数据预览面板（仅下单显示）
         self.preview_frame = ttk.LabelFrame(middle_frame, text="数据预览", padding="3")
@@ -902,6 +907,10 @@ class AutomationGUI:
             self.current_script_name = None
             self.category_label.config(text=f"当前功能: {self._format_current_function(category)}")
             self._rebuild_params()
+            # 分类级没有"完整文件路径"（文件名按脚本生成），先清掉上一个脚本的残留
+            self._update_paths_for_selected_script()
+            # 共用同一输出目录的分类：把目录本身明确显示出来，避免"不知道有没有选过"
+            self._update_category_output_panel(category)
             # 仅下单显示数据预览（其它分类隐藏并清空残留数据）
             self._update_preview_visibility(category == "下单")
         else:
@@ -938,19 +947,112 @@ class AutomationGUI:
             self.history_panel.clear_history()
 
     def _update_paths_for_selected_script(self):
-        """根据当前选中的脚本更新路径显示"""
+        """根据当前选中的脚本更新路径显示。
+
+        仅当选中**具体脚本**时才有"完整文件路径"这一概念（文件名按脚本名生成）。
+        选中分类节点时清空，避免残留上一个脚本的路径造成误解。
+        """
         script = self._get_selected_script()
         if not script:
+            self.txt_path.set("")
+            self.xls_path.set("")
             return
         output_dir = get_output_dir(self.user_config, self.current_category)
         filename = get_script_filename(script["name"])
         self.txt_path.set(os.path.join(output_dir, f"{filename}.txt"))
         self.xls_path.set(os.path.join(output_dir, f"{filename}.xls"))
 
+    # ====================== 分类级输出目录 ======================
+    # 这些分类的**所有脚本共用同一个输出目录**（config.json 的 output_dirs
+    # 就是按分类存的），因此选中分类节点时也可以明确显示"这个目录"。
+    # 组合申报特殊：全自动脚本不导出文件，只有查询类脚本才导出。
+    CATEGORY_SHARED_OUTPUT = ("查询", "通知查询", "结算单", "组合申报")
+
+    def _category_output_info(self, category):
+        """返回 (可显示的目录, 说明文字)；该分类不适用时返回 (None, None)。"""
+        if category not in self.CATEGORY_SHARED_OUTPUT:
+            return None, None
+        directory = get_output_dir(self.user_config, category)
+        if category == "组合申报":
+            return directory, "查询类脚本共用此目录"
+        return directory, "该分类下所有脚本共用此目录，文件名按脚本自动生成"
+
+    def _update_category_output_panel(self, category):
+        """在参数面板顶部插入「分类级输出目录」一行（选中分类节点时调用）。
+
+        目的：把该分类的输出目录明确显示出来，避免"不知道有没有选过路径"，
+        并提供一个「打开目录」直达入口。
+
+        实现说明：参数面板下方各控件有的用 pack、有的用 grid（如
+        `_build_query_params`），因此**不能**用 pack(before=...) 插到其它控件
+        前面（混合几何管理器会报 "isn't packed"）。改为在外部容器里用一个
+        独立的子 Frame 放在顶部，参数面板本身下移。
+        """
+        directory, hint = self._category_output_info(category)
+        if not directory:
+            return
+
+        host = self.params_host
+        holder = ttk.Frame(host)
+        # 放到参数面板**上方**：用 before 显式指定，避免受创建顺序影响
+        # （params_frame 在 _build_ui 里先 pack，直接 pack 会排到它后面）
+        holder.pack(side=tk.TOP, fill=tk.X, pady=(0, 6),
+                    before=self.params_frame)
+
+        head = ttk.Frame(holder)
+        head.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(head, text="输出目录:").pack(side=tk.LEFT)
+        path_var = tk.StringVar(value=directory)
+        entry = ttk.Entry(head, textvariable=path_var, width=32)
+        entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(4, 4))
+        ttk.Button(head, text="打开目录",
+                   command=lambda d=directory: self._open_output_dir(d)).pack(side=tk.LEFT)
+        ttk.Button(head, text="更改…",
+                   command=lambda c=category, v=path_var: self._change_category_dir(c, v)
+                   ).pack(side=tk.LEFT, padx=(4, 0))
+
+        ttk.Label(holder, text=hint, foreground="gray").pack(
+            side=tk.TOP, anchor=tk.W, pady=(4, 0))
+        ttk.Separator(holder, orient=tk.HORIZONTAL).pack(
+            side=tk.TOP, fill=tk.X, pady=(4, 0))
+
+    def _open_output_dir(self, directory):
+        """打开输出目录；不存在时先创建（默认桌面目录通常存在）。"""
+        try:
+            if directory and not os.path.isdir(directory):
+                os.makedirs(directory, exist_ok=True)
+            open_path(directory)
+        except Exception as exc:
+            messagebox.showwarning("提示", f"无法打开目录：{exc}")
+
+    def _change_category_dir(self, category, path_var):
+        """更改整个分类的输出目录，并同步刷新该分类下各脚本的路径显示。"""
+        current = path_var.get() or get_output_dir(self.user_config, category)
+        path = filedialog.askdirectory(
+            title=f"选择「{category}」分类的输出目录",
+            initialdir=current if os.path.isdir(current) else None,
+        )
+        if not path:
+            return
+        path = path.replace("/", "\\")
+        set_output_dir(self.user_config, category, path)
+        save_user_config(self.user_config)
+        self._log(f"[配置] 已更新{category}输出目录: {path}")
+        # 重建参数面板并重新挂上分类级目录行（_rebuild_params 会清掉它），
+        # 保证界面立即显示新目录，而不是等下次重新选择分类
+        self._rebuild_params()
+        self._update_paths_for_selected_script()
+        if self.current_script_name is None:
+            self._update_category_output_panel(category)
+
     def _rebuild_params(self):
         """根据分类重建参数配置面板"""
         for w in self.params_frame.winfo_children():
             w.destroy()
+        # 同时清掉上一次「分类级输出目录」行，避免切换分类后残留
+        for w in self.params_host.winfo_children():
+            if w is not self.params_frame:
+                w.destroy()
 
         if self.current_category == "查询":
             self._build_query_params()
@@ -1075,9 +1177,19 @@ class AutomationGUI:
             self._build_combo_query_params()
 
     def _build_combo_auto_params(self):
-        """组合申报/拆分申报全自动：委托数量。"""
+        """组合申报/拆分申报全自动：委托数量。
+
+        这两个脚本**不导出文件**，因此不给输出路径控件，明确提示即可，
+        避免用户以为需要（或已经）设置过导出目录。
+        """
         ttk.Label(self.params_frame, text="委托数量:").grid(row=0, column=0, sticky=tk.W, pady=5)
         ttk.Spinbox(self.params_frame, from_=1, to=999, textvariable=self.order_qty, width=10).grid(row=0, column=1, sticky=tk.W, pady=5)
+
+        ttk.Label(
+            self.params_frame,
+            text="该脚本不导出文件，无需设置输出目录。",
+            foreground="gray"
+        ).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(4, 0))
 
         self.params_frame.columnconfigure(1, weight=1)
 
