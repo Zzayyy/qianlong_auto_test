@@ -9,7 +9,7 @@ from string import Template
 
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen
-from PySide6.QtWidgets import QProxyStyle, QStyle, QStyleOptionButton
+from PySide6.QtWidgets import QAbstractItemView, QProxyStyle, QStyle, QStyleOptionButton
 
 ARROW_PATH = os.path.join(os.path.dirname(__file__), "combo_arrow.svg").replace("\\", "/")
 
@@ -90,8 +90,9 @@ QMenu {
     color: $text;
     padding: 4px 0px;
 }
-QMenu#taskContextMenu, QMenu#logContextMenu { min-width: 132px; }
-QMenu::item { padding: 6px 22px 6px 10px; }
+QMenu#taskContextMenu { min-width: 112px; }
+QMenu#logContextMenu { min-width: 132px; }
+QMenu::item { padding: 5px 10px 5px 4px; }
 QMenu::item:selected { background: #eef2f7; color: $text; }
 QMenu::item:disabled { color: $text_disabled; }
 QMenu::separator { height: 1px; background: $border; margin: 4px 8px; }
@@ -409,6 +410,12 @@ class FintechStyle(QProxyStyle):
     """自绘复选框/单选框指示器：白底、蓝勾/蓝点，选中清晰但不刺眼。"""
 
     def drawPrimitive(self, element, option, painter, widget=None):
+        # 列表/表格已有明确选中态，Qt 默认的虚线焦点框只会显得冗余。
+        if (
+            element == QStyle.PrimitiveElement.PE_FrameFocusRect
+            and isinstance(widget, QAbstractItemView)
+        ):
+            return
         if isinstance(option, QStyleOptionButton):
             if element == QStyle.PrimitiveElement.PE_IndicatorCheckBox:
                 self._draw_checkbox(option, painter)
@@ -443,6 +450,15 @@ class FintechStyle(QProxyStyle):
             painter.restore()
             return
         super().drawComplexControl(control, option, painter, widget)
+
+    def pixelMetric(self, metric, option=None, widget=None):
+        if metric == QStyle.PixelMetric.PM_MenuHMargin:
+            return 2
+        if metric == QStyle.PixelMetric.PM_MenuVMargin:
+            return 2
+        if metric == QStyle.PixelMetric.PM_MenuPanelWidth:
+            return 0
+        return super().pixelMetric(metric, option, widget)
 
     @staticmethod
     def _pen_color(option, color_key):

@@ -369,6 +369,12 @@ class TaskCenter(QWidget):
         except AttributeError:  # QContextMenuEvent 使用 globalPos()
             return QPoint(event.globalPos().x(), event.globalPos().y())
 
+    def _visual_rect(self, item):
+        """QTreeWidget.visualRect 只接受 QModelIndex，不接受 QTreeWidgetItem。"""
+        if item is None:
+            return None
+        return self.tree.visualRect(self.tree.indexFromItem(item))
+
     def _tree_relative_y(self, event):
         """把 viewport 相对 y 转成 tree 相对 y（含表头高度）。"""
         return self._event_viewport_pos(event).y() + self.tree.viewport().pos().y()
@@ -901,8 +907,8 @@ class TaskCenter(QWidget):
         if item is None:
             first = self.tree.topLevelItem(0)
             last = self.tree.topLevelItem(count - 1)
-            first_rect = self.tree.visualRect(first)
-            last_rect = self.tree.visualRect(last)
+            first_rect = self._visual_rect(first)
+            last_rect = self._visual_rect(last)
             if not first_rect.isValid() or not last_rect.isValid():
                 return None
             if viewport_y < first_rect.top():
@@ -911,7 +917,7 @@ class TaskCenter(QWidget):
         row = self.tree.indexOfTopLevelItem(item)
         if row < 0:
             return None
-        rect = self.tree.visualRect(item)
+        rect = self._visual_rect(item)
         after = viewport_y > rect.top() + rect.height() / 2
         return (row, after)
 
@@ -936,7 +942,7 @@ class TaskCenter(QWidget):
             # 空队列也要给出明确的可放置反馈；此时释放会追加为第一项。
             line_y = max(0, min(int(viewport_y), height - 2))
         elif at_end:
-            last_rect = self.tree.visualRect(self.tree.topLevelItem(count - 1))
+            last_rect = self._visual_rect(self.tree.topLevelItem(count - 1))
             if not last_rect.isValid() or last_rect.bottom() >= height:
                 line_y = height - 2
             else:
@@ -944,14 +950,14 @@ class TaskCenter(QWidget):
         else:
             item = self.tree.itemAt(QPoint(max(1, viewport.width() // 2), int(viewport_y)))
             if item is None:
-                first_rect = self.tree.visualRect(self.tree.topLevelItem(0))
-                last_rect = self.tree.visualRect(self.tree.topLevelItem(count - 1))
+                first_rect = self._visual_rect(self.tree.topLevelItem(0))
+                last_rect = self._visual_rect(self.tree.topLevelItem(count - 1))
                 if not first_rect.isValid() or not last_rect.isValid():
                     self._hide_drop_indicator()
                     return
                 line_y = first_rect.top() if viewport_y < first_rect.top() else last_rect.bottom() + 1
             else:
-                rect = self.tree.visualRect(item)
+                rect = self._visual_rect(item)
                 after = viewport_y > rect.top() + rect.height() / 2
                 line_y = rect.bottom() + 1 if after else rect.top()
             line_y = max(0, min(int(line_y), height - 2))
