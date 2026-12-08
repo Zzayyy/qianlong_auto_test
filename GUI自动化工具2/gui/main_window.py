@@ -171,28 +171,6 @@ def _clear_layout(layout):
             child.deleteLater()
 
 
-def _wrap_nav_text(text, limit=14):
-    """左侧导航长名称折行：优先在 _ / - 空格处断行，否则按长度断。"""
-    text = str(text)
-    if len(text) <= limit:
-        return text
-    break_at = -1
-    for sep in ("_", "/", "-", " "):
-        pos = text.rfind(sep, 0, limit)
-        if pos > 0:
-            break_at = pos + 1
-            break
-    if break_at <= 0:
-        for sep in ("_", "/", "-", " "):
-            pos = text.find(sep, 1)
-            if pos > 0:
-                break_at = pos + 1
-                break
-    if break_at <= 0 or break_at >= len(text):
-        break_at = limit
-    return text[:break_at] + "\n" + text[break_at:]
-
-
 class ExcelPreviewModel(QAbstractTableModel):
     """Excel 前 50 行预览模型；只读，数据由 _preview_excel 灌入。"""
 
@@ -762,8 +740,8 @@ class AutomationGUI(QMainWindow):
         self.script_tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.script_tree.setIndentation(14)
         self.script_tree.setAlternatingRowColors(False)
-        self.script_tree.setWordWrap(True)
-        self.script_tree.setTextElideMode(Qt.TextElideMode.ElideNone)
+        self.script_tree.setWordWrap(False)
+        self.script_tree.setTextElideMode(Qt.TextElideMode.ElideRight)
         # 迁移时遗漏的信号连接：选择脚本/分类后重建参数区，双击脚本直接执行。
         self.script_tree.currentItemChanged.connect(self._on_tree_select)
         self.script_tree.itemDoubleClicked.connect(self._on_tree_double_click)
@@ -1062,13 +1040,10 @@ class AutomationGUI(QMainWindow):
                         f"script::{category}::{s.get('query_key') or s['path']}"
                         f"::{s['name']}"
                     )
-                    display_name = _wrap_nav_text(s["name"])
-                    script_item = QTreeWidgetItem([display_name])
+                    script_item = QTreeWidgetItem([s["name"]])
                     script_item.setData(0, Qt.ItemDataRole.UserRole, sid_iid)
                     script_item.setToolTip(0, s["name"])
                     script_item.setIcon(0, category_icon(category, PALETTE["text_muted"]))
-                    if "\n" in display_name:
-                        script_item.setSizeHint(0, QSize(-1, 34))
                     parent_item.addChild(script_item)
                     self.tree_script_map[sid_iid] = {"script": s, "category": category}
                     self._tree_items[sid_iid] = script_item

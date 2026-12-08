@@ -14,11 +14,11 @@ HistoryPanel(parent, controller)，挂在主窗口右侧标签容器的「任务
 from datetime import datetime
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
-    QGroupBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -92,19 +92,40 @@ class HistoryPanel(QWidget):
         self._build_list(root)
 
     def _make_stat_card(self, layout, title):
-        """生成一个统计卡片（标题 + 大号数值），返回数值标签引用"""
-        card = QGroupBox(title, self)
+        """生成统一风格的统计卡（标题 + 数值），返回数值标签引用。"""
+        card = QFrame(self)
+        card.setObjectName("statCard")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(4, 2, 4, 4)
+        card_layout.setContentsMargins(10, 7, 10, 8)
         card_layout.setSpacing(2)
+
+        title_label = QLabel(title, card)
+        title_label.setObjectName("statTitle")
+        card_layout.addWidget(title_label)
+
         value_label = QLabel("—", card)
-        font = QFont("Microsoft YaHei UI", 15, QFont.Weight.Bold)
-        value_label.setFont(font)
-        value_label.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
-        value_label.setStyleSheet("color: #0078d4;")
+        value_label.setObjectName("statValue")
+        value_label.setAlignment(
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
+        )
         card_layout.addWidget(value_label)
+
         layout.addWidget(card, 1)
         return value_label
+
+    @staticmethod
+    def _set_stat_tone(label, tone="default"):
+        """切换统计数值的语义色，样式统一由 QSS 提供。"""
+        names = {
+            "default": "statValue",
+            "muted": "statValueMuted",
+            "good": "statValueGood",
+            "warn": "statValueWarn",
+            "bad": "statValueBad",
+        }
+        label.setObjectName(names.get(tone, "statValue"))
+        label.style().unpolish(label)
+        label.style().polish(label)
 
     def _make_combo(self, items, var, layout, on_changed=None, width=None):
         """按 qt_compat 变量创建下拉框，并同步变量值。"""
@@ -230,16 +251,18 @@ class HistoryPanel(QWidget):
         self.stat_avg.setText(self.gui.history.format_elapsed(st["avg_elapsed"]))
         self.stat_success.setText(f"{rate:.0f}%")
 
-        # 成功率配色
+        # 成功率语义色；其它统计值保持中性深色，避免整片高饱和。
         if not st["finished"]:
-            color = "#888888"
+            tone = "muted"
         elif rate >= 80:
-            color = "#008000"
+            tone = "good"
         elif rate >= 50:
-            color = "#FF8C00"
+            tone = "warn"
         else:
-            color = "#f44747"
-        self.stat_success.setStyleSheet(f"color: {color};")
+            tone = "bad"
+        self._set_stat_tone(self.stat_success, tone)
+        for label in (self.stat_avg, self.stat_today, self.stat_total):
+            self._set_stat_tone(label)
 
     def _refresh_list(self):
         """刷新列表视图（筛选交给 SQL，只取当前页，不读全表）"""

@@ -122,36 +122,54 @@ QLabel#workspaceTitle {
 }
 
 QGroupBox {
-    background: transparent;
-    border: 1px solid $border;
-    border-radius: 5px;
-    margin-top: 10px;
-    padding: 8px 8px 6px 8px;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 10px;
-    padding: 0 4px;
-    color: $text_muted;
-}
-QGroupBox#workInfoPanel {
-    background: $surface_alt;
-    border: 1px solid $border;
-    border-radius: 5px;
-    margin-top: 10px;
-    padding: 8px;
-}
-QGroupBox#workFlowPanel {
     background: $surface;
     border: 1px solid $border;
-    border-radius: 5px;
-    margin-top: 10px;
-    padding: 8px;
+    border-radius: 6px;
+    margin-top: 0px;
+    padding: 24px 10px 10px 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: padding;
+    subcontrol-position: top left;
+    left: 10px;
+    top: 7px;
+    padding: 0px;
+    color: $text_secondary;
+    font-weight: 600;
+}
+QGroupBox#workInfoPanel, QGroupBox#workFlowPanel {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 6px;
+    margin-top: 0px;
+    padding: 24px 10px 10px 10px;
 }
 QLabel#flowLabel {
     color: $text_muted;
     padding: 2px 0px;
 }
+
+QFrame#statCard {
+    background: $surface;
+    border: 1px solid $border;
+    border-radius: 6px;
+    min-height: 56px;
+}
+QLabel#statTitle {
+    color: $text_muted;
+    font-size: 8.5pt;
+}
+QLabel#statValue, QLabel#statValueMuted, QLabel#statValueGood,
+QLabel#statValueWarn, QLabel#statValueBad {
+    font-size: 14pt;
+    font-weight: 600;
+    padding: 1px 0px 0px 0px;
+}
+QLabel#statValue { color: $text; }
+QLabel#statValueMuted { color: $text_muted; }
+QLabel#statValueGood { color: $success; }
+QLabel#statValueWarn { color: $warning; }
+QLabel#statValueBad { color: $error; }
 
 QLineEdit, QComboBox, QSpinBox, QDateEdit, QTimeEdit {
     background: $surface;
@@ -276,6 +294,11 @@ QTreeWidget::item, QTableView::item, QTableWidget::item {
 QTreeWidget::item:selected, QTableView::item:selected, QTableWidget::item:selected {
     background: #eef2f7;
     color: $text;
+}
+QTableView#previewTable {
+    background: transparent;
+    border: none;
+    border-radius: 0px;
 }
 QTreeWidget#script_tree {
     background: transparent;
