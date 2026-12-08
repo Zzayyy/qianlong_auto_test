@@ -3,9 +3,9 @@ openpyxl
 pandas
 python-calamine
 xlrd
-tkinterdnd2
 pyinstaller
 mss
 rapidocr
 onnxruntime
 uiautomation
+PySide6

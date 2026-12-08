@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 import calendar
 from .task import Task
 from config import IS_FROZEN, PROJECT_ROOT
+from gui.qt_compat import ui_call
 
 WEEKDAY_NAMES = ["周一","周二","周三","周四","周五","周六","周日"]
 
@@ -332,9 +333,9 @@ class TaskScheduler:
                     self._save(); break
         self._executing=False; self._set_running_flag(sched["id"],False)
         st = "成功" if rc==0 else "失败"
-        self.gui.root.after(0,lambda: self.gui._set_status("定时任务: " + sched.get("name","") + " " + st))
-        self.gui.root.after(0,lambda: self.gui._refresh_history())
-        if self._view: self.gui.root.after(0,self._view._refresh)
+        ui_call(lambda: self.gui._set_status("定时任务: " + sched.get("name","") + " " + st))
+        ui_call(lambda: self.gui._refresh_history())
+        if self._view: ui_call(self._view._refresh)
         self._log("完成: " + sched.get("name","") + " " + st + "，下次: " + sched.get("next_run","无"))
     def _on_error(self, sched, err):
         ns = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -347,16 +348,16 @@ class TaskScheduler:
                     self._save(); break
         self._executing=False; self._set_running_flag(sched["id"],False)
         self._log(f"异常: {sched.get('name')} - {err}")
-        if self._view: self.gui.root.after(0,self._view._refresh)
+        if self._view: ui_call(self._view._refresh)
 
     def _set_running_flag(self, tid, running):
         with self._lock:
             for t in self._tasks:
                 if t["id"]==tid: t["status"]="运行中" if running else ("等待" if t.get("enabled") else "已禁用"); self._save(); break
-        if self._view: self.gui.root.after(0,self._view._refresh)
+        if self._view: ui_call(self._view._refresh)
 
     def _log(self, msg):
-        self.gui.root.after(0,self.gui._log,f"[调度] {msg}")
+        ui_call(self.gui._log, f"[调度] {msg}")
 
     def bind_view(self, view):
         self._view = view

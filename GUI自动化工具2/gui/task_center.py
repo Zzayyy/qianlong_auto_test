@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""任务中心：可编排一组脚本按固定顺序自动执行
+"""任务中心：可编排一组脚本按固定顺序自动执行（PySide6 版）
 
 功能：
   - 把「当前分类」中已选中的脚本加入任务队列（带参数快照）
@@ -25,9 +25,37 @@
 
 import os
 import json
-import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
-from gui.widgets import ask_string
+
+from PySide6.QtCore import QEvent, QPoint, Qt
+from PySide6.QtGui import QAction, QBrush, QColor
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QComboBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMenu,
+    QPushButton,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from gui.icons import icon
+from gui.qt_compat import (
+    BooleanVar,
+    ChineseDialog,
+    ask_string,
+    ask_yes_no,
+    show_error,
+    show_info,
+    show_warning,
+    ui_call,
+)
 from gui.history import (
     STATUS_SUCCESS,
     STATUS_FAILED,
@@ -44,35 +72,31 @@ from config import (
 # 编队下拉中的占位项：表示当前队列是用户临时编排，未归入任何编队
 GROUP_PLACEHOLDER = "（自定义队列）"
 
+_INDICATOR_BLUE = "background-color: #0078d4;"
 
-class GroupPicker(simpledialog.Dialog):
+
+class GroupPicker(ChineseDialog):
     """模态选择框：从编队列表中挑选一个（用于「追加编队」）"""
 
     def __init__(self, parent, groups, title=None):
+        super().__init__(parent, title=title or "选择编队")
         self.groups = groups
         self.result = None
-        super().__init__(parent, title=title)
+        self.list_widget = QListWidget(self)
+        self.list_widget.addItems([g["name"] for g in groups])
+        if groups:
+            self.list_widget.setCurrentRow(0)
+        self.add_widget(self.list_widget)
+        self.accepted.connect(self._on_accepted)
+        self.resize(320, 240)
 
-    def body(self, master):
-        ttk.Label(master, text="选择要追加的编队:").pack(anchor=tk.W, padx=8, pady=(8, 2))
-        self.listbox = tk.Listbox(
-            master, height=min(10, max(3, len(self.groups))), width=32,
-            selectmode=tk.SINGLE, exportselection=False
-        )
-        for g in self.groups:
-            self.listbox.insert(tk.END, g["name"])
-        self.listbox.pack(fill=tk.BOTH, expand=True, padx=8, pady=2)
-        if self.groups:
-            self.listbox.selection_set(0)
-        return self.listbox
-
-    def apply(self):
-        sel = self.listbox.curselection()
-        if sel:
-            self.result = self.listbox.get(sel[0])
+    def _on_accepted(self):
+        item = self.list_widget.currentItem()
+        if item is not None:
+            self.result = item.text()
 
 
-class SaveGroupDialog(simpledialog.Dialog):
+class SaveGroupDialog(ChineseDialog):
     """保存编队对话框：名称 + 可选「设为通用编队（所有客户端可见）」。
 
     result_name：去除首尾空格后的编队名（取消时为 None）
@@ -80,39 +104,32 @@ class SaveGroupDialog(simpledialog.Dialog):
     """
 
     def __init__(self, parent, title="保存为编队"):
+        super().__init__(parent, title=title)
         self.result_name = None
         self.result_universal = False
-        super().__init__(parent, title=title)
 
-    def body(self, master):
-        master.grid_columnconfigure(1, weight=1)
-        ttk.Label(master, text="编队名称:").grid(row=0, column=0, sticky=tk.W, padx=10, pady=(12, 4))
-        self.name_var = tk.StringVar()
-        self.name_entry = ttk.Entry(master, textvariable=self.name_var, width=28)
-        self.name_entry.grid(row=0, column=1, sticky=tk.EW, padx=(0, 10), pady=(12, 4))
-        self.universal_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            master,
-            text="设为通用编队（所有客户端可见）",
-            variable=self.universal_var,
-        ).grid(row=1, column=0, columnspan=2, sticky=tk.W, padx=10, pady=(2, 4))
-        self.bind("<Return>", self.ok)
-        return self.name_entry
+        form = QWidget(self)
+        form_layout = QHBoxLayout(form)
+        form_layout.setContentsMargins(0, 0, 0, 0)
+        form_layout.addWidget(QLabel("编队名称:", form))
+        self.name_entry = QLineEdit(form)
+        form_layout.addWidget(self.name_entry, 1)
+        self.add_widget(form)
 
-    def buttonbox(self):
-        """底部按钮：确定/取消（中文文案）"""
-        box = ttk.Frame(self)
-        ttk.Button(box, text="取消", width=8, command=self.cancel).pack(side=tk.RIGHT, padx=(4, 10))
-        ttk.Button(box, text="确定", width=8, command=self.ok).pack(side=tk.RIGHT)
-        box.pack(fill=tk.X, pady=(6, 10))
+        self.universal_check = QCheckBox("设为通用编队（所有客户端可见）", self)
+        self.add_widget(self.universal_check)
 
-    def apply(self):
-        self.result_name = self.name_var.get().strip()
-        self.result_universal = self.universal_var.get()
+        self.name_entry.returnPressed.connect(self.accept)
+        self.accepted.connect(self._on_accepted)
+        self.resize(360, 130)
+
+    def _on_accepted(self):
+        self.result_name = self.name_entry.text().strip()
+        self.result_universal = self.universal_check.isChecked()
 
 
-class TaskCenter:
-    """任务中心面板（挂在主窗口右侧 Notebook 的「任务中心」标签页）"""
+class TaskCenter(QWidget):
+    """任务中心面板（挂在主窗口右侧 QTabWidget 的「任务中心」标签页）"""
 
     # 任务状态
     ST_PENDING = "等待"       # 待执行
@@ -124,10 +141,11 @@ class TaskCenter:
 
     def __init__(self, parent, controller):
         """
-        parent:   承载本面板的 Frame
+        parent:    承载本面板的 QWidget（由 QTabWidget 以 insertTab 挂载）
         controller: 引用 AutomationGUI 实例（提供 collect_params / gui 等能力）
         """
-        self.parent = parent
+        super().__init__(parent)
+        self.parent_widget = parent
         self.controller = controller
         self.gui = controller.gui
 
@@ -154,6 +172,12 @@ class TaskCenter:
         self._transient_label = ""
         self._settings_batch = None
 
+        # 拖拽状态
+        self._drag_index = None
+        self._drag_motion = False
+        self._drag_start_pos = QPoint()
+        self._drag_start_y = 0
+
         # 持久化路径
         self.file_path = os.path.join(self.gui.data_dir, "task_center.json")
         self.groups_path = os.path.join(self.gui.data_dir, "task_groups.json")
@@ -164,123 +188,196 @@ class TaskCenter:
 
     # ====================== UI 构建 ======================
     def _build_ui(self):
-        parent = self.parent
+        root = QVBoxLayout(self)
+        root.setContentsMargins(5, 5, 5, 5)
+        root.setSpacing(5)
 
         # —— 工具条 ——
-        tool_frame = ttk.Frame(parent)
-        tool_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
-
-        self.summary_label = ttk.Label(tool_frame, text="队列: 0 项 | 等待执行", foreground="gray")
-        self.summary_label.pack(side=tk.LEFT)
+        tool_frame = QWidget(self)
+        tool_layout = QHBoxLayout(tool_frame)
+        tool_layout.setContentsMargins(0, 0, 0, 0)
+        self.summary_label = QLabel("队列: 0 项 | 等待执行", tool_frame)
+        self.summary_label.setObjectName("hintLabel")
+        tool_layout.addWidget(self.summary_label)
+        tool_layout.addStretch(1)
 
         # 右侧按钮：从左到右依次为 开始顺序执行 / 继续执行 / 停止
-        ttk.Button(tool_frame, text="停止", command=self._on_stop, width=8).pack(side=tk.RIGHT, padx=(2, 0))
-        self.btn_resume = ttk.Button(
-            tool_frame, text="继续执行", command=self.resume, width=11, state=tk.DISABLED
-        )
-        self.btn_resume.pack(side=tk.RIGHT, padx=(2, 0))
-        ttk.Button(tool_frame, text="开始顺序执行", command=self.start, width=13).pack(side=tk.RIGHT, padx=(2, 0))
+        self.btn_start = QPushButton("开始顺序执行", tool_frame)
+        self.btn_resume = QPushButton("继续执行", tool_frame)
+        self.btn_stop = QPushButton("停止", tool_frame)
+        self.btn_start.clicked.connect(self.start)
+        self.btn_resume.clicked.connect(self.resume)
+        self.btn_stop.clicked.connect(self._on_stop)
+        for btn in (self.btn_start, self.btn_resume, self.btn_stop):
+            btn.setMinimumWidth(80)
+            tool_layout.addWidget(btn)
+        root.addWidget(tool_frame)
 
         # —— 编队管理条 ——
-        group_frame = ttk.Frame(parent)
-        group_frame.pack(side=tk.TOP, fill=tk.X, pady=(0, 5))
+        group_frame = QWidget(self)
+        group_layout = QVBoxLayout(group_frame)
+        group_layout.setContentsMargins(0, 0, 0, 0)
+        group_layout.setSpacing(3)
 
-        row1 = ttk.Frame(group_frame)
-        row1.pack(side=tk.TOP, fill=tk.X)
-        ttk.Label(row1, text="编队:").pack(side=tk.LEFT, padx=(0, 4))
-        self.group_combo = ttk.Combobox(row1, state="readonly", width=20)
-        self.group_combo.pack(side=tk.LEFT, padx=(0, 4))
-        self.group_combo.bind("<<ComboboxSelected>>", self._on_group_selected)
-        self.group_hint = ttk.Label(row1, text="", foreground="#f44747")
-        self.group_hint.pack(side=tk.LEFT)
-        self.show_all_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            row1, text="显示全部", variable=self.show_all_var,
-            command=self._on_toggle_show_all,
-        ).pack(side=tk.LEFT, padx=(6, 0))
+        row1 = QWidget(group_frame)
+        row1_layout = QHBoxLayout(row1)
+        row1_layout.setContentsMargins(0, 0, 0, 0)
+        row1_layout.addWidget(QLabel("编队:", row1))
+        self.group_combo = QComboBox(row1)
+        self.group_combo.setMinimumWidth(160)
+        self.group_combo.currentTextChanged.connect(self._on_group_selected)
+        row1_layout.addWidget(self.group_combo)
+        self.group_hint = QLabel("", row1)
+        self.group_hint.setObjectName("errorLabel")
+        row1_layout.addWidget(self.group_hint)
+        self.show_all_var = BooleanVar(False)
+        self.show_all_check = QCheckBox("显示全部", row1)
+        self.show_all_check.setChecked(False)
+        self.show_all_check.toggled.connect(self._on_toggle_show_all)
+        row1_layout.addWidget(self.show_all_check)
+        row1_layout.addStretch(1)
+        group_layout.addWidget(row1)
 
-        row2 = ttk.Frame(group_frame)
-        row2.pack(side=tk.TOP, fill=tk.X, pady=(3, 0))
-        self.btn_save_group = ttk.Button(
-            row2, text="保存为编队", command=self.save_group, width=11
-        )
-        self.btn_save_group.pack(side=tk.LEFT, padx=2)
-        self.btn_update_group = ttk.Button(
-            row2, text="更新编队", command=self.update_group, width=11
-        )
-        self.btn_update_group.pack(side=tk.LEFT, padx=2)
-        self.btn_rename_group = ttk.Button(
-            row2, text="重命名", command=self.rename_group, width=11
-        )
-        self.btn_rename_group.pack(side=tk.LEFT, padx=2)
-        self.btn_append_group = ttk.Button(
-            row2, text="追加编队", command=self.append_group, width=11
-        )
-        self.btn_append_group.pack(side=tk.LEFT, padx=2)
-        self.btn_del_group = ttk.Button(
-            row2, text="删除编队", command=self.delete_group, width=11
-        )
-        self.btn_del_group.pack(side=tk.LEFT, padx=2)
+        row2 = QWidget(group_frame)
+        row2_layout = QHBoxLayout(row2)
+        row2_layout.setContentsMargins(0, 0, 0, 0)
+        self.btn_save_group = QPushButton("保存为编队", row2)
+        self.btn_update_group = QPushButton("更新编队", row2)
+        self.btn_rename_group = QPushButton("重命名", row2)
+        self.btn_append_group = QPushButton("追加编队", row2)
+        self.btn_del_group = QPushButton("删除编队", row2)
+        self.btn_save_group.clicked.connect(self.save_group)
+        self.btn_update_group.clicked.connect(self.update_group)
+        self.btn_rename_group.clicked.connect(self.rename_group)
+        self.btn_append_group.clicked.connect(self.append_group)
+        self.btn_del_group.clicked.connect(self.delete_group)
+        for btn in (
+            self.btn_save_group, self.btn_update_group, self.btn_rename_group,
+            self.btn_append_group, self.btn_del_group,
+        ):
+            btn.setMinimumWidth(78)
+            row2_layout.addWidget(btn)
+        row2_layout.addStretch(1)
+        group_layout.addWidget(row2)
+        root.addWidget(group_frame)
 
         # —— 队列列表 ——
-        list_frame = ttk.Frame(parent)
-        list_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        list_frame = QWidget(self)
+        list_layout = QVBoxLayout(list_frame)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        self.tree = QTreeWidget(list_frame)
+        self.tree.setObjectName("task_center_tree")
+        self.tree.setColumnCount(4)
+        self.tree.setHeaderLabels(["#", "任务", "分类", "状态"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        header = self.tree.header()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(0, 40)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(2, 90)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        header.resizeSection(3, 70)
 
-        columns = ("no", "task", "category", "status")
-        self.tree = ttk.Treeview(
-            list_frame, columns=columns, show="headings", height=12, selectmode=tk.BROWSE
-        )
-        self.tree.heading("no", text="#")
-        self.tree.heading("task", text="任务")
-        self.tree.heading("category", text="分类")
-        self.tree.heading("status", text="状态")
-        self.tree.column("no", width=34, stretch=False, anchor=tk.CENTER)
-        self.tree.column("task", width=160, stretch=True)
-        self.tree.column("category", width=80, stretch=False)
-        self.tree.column("status", width=55, stretch=False, anchor=tk.CENTER)
+        self.tree.viewport().setMouseTracking(True)
+        self.tree.viewport().installEventFilter(self)
 
-        # 状态配色
-        self.tree.tag_configure("running", foreground="#0000FF")
-        self.tree.tag_configure("success", foreground="#008000")
-        self.tree.tag_configure("failed", foreground="#f44747")
-        self.tree.tag_configure("error", foreground="#f44747")
-        self.tree.tag_configure("stopped", foreground="#BDB76B")
-        self.tree.tag_configure("pending", foreground="#808080")
+        # 右键菜单：先按选中项切换条目 enabled 状态，再 exec(globalPos)
+        self.menu = QMenu(self)
+        self.menu.setObjectName("taskContextMenu")
+        self._selection_actions = []
+        for label, slot, icon_name in (
+            ("复制", self._ctx_copy, "copy"),
+            ("上移", self._ctx_move_up, "up"),
+            ("下移", self._ctx_move_down, "down"),
+            ("删除", self._ctx_delete, "trash"),
+        ):
+            action = QAction(icon(icon_name, size=14), label, self.menu)
+            action.triggered.connect(slot)
+            self.menu.addAction(action)
+            self._selection_actions.append(action)
+        self.menu.addSeparator()
+        clear_action = QAction(icon("clear", size=14), "清空", self.menu)
+        clear_action.triggered.connect(self._ctx_clear)
+        self.menu.addAction(clear_action)
 
-        v_scroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=v_scroll.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        # 拖拽落点指示线：挂在 viewport 上，坐标与 visualRect 一致
+        self.drop_indicator = QWidget(self.tree.viewport())
+        self.drop_indicator.setObjectName("task_center_drop_indicator")
+        self.drop_indicator.setStyleSheet(_INDICATOR_BLUE)
+        self.drop_indicator.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.drop_indicator.setFixedHeight(2)
+        self.drop_indicator.hide()
 
-        # 拖拽排序 + 右键菜单
-        self.tree.bind("<ButtonPress-1>", self._on_drag_start)
-        self.tree.bind("<B1-Motion>", self._on_drag_motion)
-        self.tree.bind("<ButtonRelease-1>", self._on_drag_end)
-        self.tree.bind("<Button-3>", self._on_right_click)
-        self.menu = tk.Menu(self.tree, tearoff=0)
-        self.menu.add_command(label="复制", command=self._ctx_copy)
-        self.menu.add_command(label="上移", command=self._ctx_move_up)
-        self.menu.add_command(label="下移", command=self._ctx_move_down)
-        self.menu.add_command(label="删除", command=self._ctx_delete)
-        self.menu.add_separator()
-        self.menu.add_command(label="清空", command=self._ctx_clear)
-        self._drag_index = None
-        self._drag_motion = False
-        self._drag_start_y = 0
-
-        # 拖拽落点指示线（跟随光标显示插入位置）
-        self.drop_indicator = tk.Frame(self.tree.master, height=2, background="#0078d4")
-        self.drop_indicator.place_forget()
+        list_layout.addWidget(self.tree)
+        root.addWidget(list_frame, 1)
 
         # —— 任务操作按钮 ——
-        btn_frame = ttk.Frame(parent)
-        btn_frame.pack(side=tk.TOP, fill=tk.X, pady=(5, 0))
+        btn_frame = QWidget(self)
+        btn_layout = QHBoxLayout(btn_frame)
+        btn_layout.setContentsMargins(0, 0, 0, 0)
+        self.btn_add_selected = QPushButton("加入当前选中脚本", btn_frame)
+        self.btn_move_up = QPushButton("上移", btn_frame)
+        self.btn_move_down = QPushButton("下移", btn_frame)
+        self.btn_delete = QPushButton("删除", btn_frame)
+        self.btn_clear = QPushButton("清空", btn_frame)
+        self.btn_add_selected.clicked.connect(self.add_selected)
+        self.btn_move_up.clicked.connect(self._move_up)
+        self.btn_move_down.clicked.connect(self._move_down)
+        self.btn_delete.clicked.connect(self._delete)
+        self.btn_clear.clicked.connect(self._clear)
+        for btn in (
+            self.btn_add_selected, self.btn_move_up, self.btn_move_down,
+            self.btn_delete, self.btn_clear,
+        ):
+            btn_layout.addWidget(btn)
+        btn_layout.addStretch(1)
+        root.addWidget(btn_frame)
 
-        ttk.Button(btn_frame, text="加入当前选中脚本", command=self.add_selected).pack(side=tk.LEFT, padx=2)
-        ttk.Button(btn_frame, text="上移", command=self._move_up).pack(side=tk.LEFT, padx=2)
-        ttk.Button(btn_frame, text="下移", command=self._move_down).pack(side=tk.LEFT, padx=2)
-        ttk.Button(btn_frame, text="删除", command=self._delete).pack(side=tk.LEFT, padx=2)
-        ttk.Button(btn_frame, text="清空", command=self._clear).pack(side=tk.LEFT, padx=2)
+    # ====================== Qt 事件转发 ======================
+    def eventFilter(self, obj, event):
+        if obj is self.tree.viewport():
+            event_type = event.type()
+            if event_type == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._on_drag_start(event)
+            elif event_type == QEvent.Type.MouseMove:
+                self._on_drag_motion(event)
+            elif event_type == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                self._on_drag_end(event)
+            elif event_type == QEvent.Type.ContextMenu:
+                self._on_right_click(event)
+                return True
+        return super().eventFilter(obj, event)
+
+    @staticmethod
+    def _event_viewport_pos(event):
+        """鼠标事件坐标：QTreeWidget viewport 相对坐标。"""
+        try:
+            return event.position().toPoint()
+        except AttributeError:  # 兼容旧式 QPoint 事件
+            return QPoint(event.pos().x(), event.pos().y())
+
+    @staticmethod
+    def _event_global_pos(event):
+        """全局坐标：QMouseEvent 与 QContextMenuEvent 的接口不同。"""
+        try:
+            return event.globalPosition().toPoint()
+        except AttributeError:  # QContextMenuEvent 使用 globalPos()
+            return QPoint(event.globalPos().x(), event.globalPos().y())
+
+    def _tree_relative_y(self, event):
+        """把 viewport 相对 y 转成 tree 相对 y（含表头高度）。"""
+        return self._event_viewport_pos(event).y() + self.tree.viewport().pos().y()
+
+    def _viewport_y(self, tree_y):
+        """把 tree 相对 y 转成 viewport 相对 y。"""
+        if tree_y is None:
+            tree_y = self.tree.viewport().height()
+        return float(tree_y) - self.tree.viewport().pos().y()
 
     # ====================== 编队（分组）管理 ======================
     def _load_groups(self):
@@ -304,7 +401,7 @@ class TaskCenter:
             with open(self.groups_path, "w", encoding="utf-8") as f:
                 json.dump({"groups": self.groups}, f, ensure_ascii=False, indent=2)
         except Exception as e:
-            self.gui.logger.error(f"编队保存失败: {e}")
+            self.gui._log(f"编队保存失败: {e}")
 
     def _visible_groups(self):
         """按当前客户端过滤编队：client_id 为空（通用编队）或等于当前客户端；「显示全部」时返回全部。"""
@@ -313,47 +410,52 @@ class TaskCenter:
         cid = self.controller.client_id
         return [g for g in self.groups if not g.get("client_id") or g.get("client_id") == cid]
 
-    def _on_toggle_show_all(self):
+    def _on_toggle_show_all(self, checked=None):
         """切换「显示全部」：刷新编队下拉，保持当前选择（不可见时复位到占位项）"""
+        self.show_all_var.set(bool(self.show_all_check.isChecked()))
         self._refresh_group_combo(self._current_group or GROUP_PLACEHOLDER)
 
     def _refresh_group_combo(self, select=None):
         """刷新编队下拉框，并复位当前编队标记"""
         visible = self._visible_groups()
         names = [GROUP_PLACEHOLDER] + [g["name"] for g in visible]
-        self.group_combo["values"] = names
-        if select is None or select not in names:
-            self.group_combo.set(GROUP_PLACEHOLDER)
-            self._current_group = None
-        else:
-            self.group_combo.set(select)
-            self._current_group = None if select == GROUP_PLACEHOLDER else select
+        self.group_combo.blockSignals(True)
+        try:
+            self.group_combo.clear()
+            self.group_combo.addItems(names)
+            if select is None or select not in names:
+                self.group_combo.setCurrentText(GROUP_PLACEHOLDER)
+                self._current_group = None
+            else:
+                self.group_combo.setCurrentText(select)
+                self._current_group = None if select == GROUP_PLACEHOLDER else select
+        finally:
+            self.group_combo.blockSignals(False)
         self._refresh_group_controls()
         self._update_group_hint()
 
     def _refresh_group_controls(self):
         """根据下拉选择启用/禁用「更新编队 / 删除编队」按钮"""
-        name = self.group_combo.get()
+        name = self.group_combo.currentText()
         has_group = bool(name) and name != GROUP_PLACEHOLDER and any(g["name"] == name for g in self.groups)
-        state = tk.NORMAL if has_group else tk.DISABLED
-        self.btn_del_group.config(state=state)
-        self.btn_update_group.config(state=state)
-        self.btn_rename_group.config(state=state)
+        self.btn_del_group.setEnabled(has_group)
+        self.btn_update_group.setEnabled(has_group)
+        self.btn_rename_group.setEnabled(has_group)
 
     def _update_group_hint(self):
         """显示当前编队是否有未保存修改"""
         if self._current_group and self._dirty:
-            self.group_hint.config(text="● 有未保存修改")
+            self.group_hint.setText("● 有未保存修改")
         else:
-            self.group_hint.config(text="")
+            self.group_hint.setText("")
 
-    def _on_group_selected(self, event=None):
+    def _on_group_selected(self, *args):
         """下拉选择编队：直接载入该编队组合好的脚本（覆盖当前队列）"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中，请先停止")
+            show_warning(self, "提示", "任务正在执行中，请先停止")
             self._refresh_group_combo(self._current_group or GROUP_PLACEHOLDER)
             return
-        name = self.group_combo.get()
+        name = self.group_combo.currentText()
         if not name:
             return
         # 主动选「自定义队列」：脱离编队，但保留当前队列内容
@@ -371,7 +473,8 @@ class TaskCenter:
         gid = group.get("client_id") or ""
         if gid and gid != self.controller.client_id:
             cur_name = get_client_name(self.controller.client_id) or self.controller.client_id or "未设置"
-            if not messagebox.askyesno(
+            if not ask_yes_no(
+                self,
                 "提示",
                 f"编队「{name}」属于客户端「{get_client_name(gid) or gid}」，\n"
                 f"而当前客户端是「{cur_name}」。\n\n"
@@ -414,6 +517,14 @@ class TaskCenter:
             "params": t["params"],
         }
 
+    @staticmethod
+    def _snapshot(tasks):
+        """执行收尾用的任务快照：params 深一层复制，避免后续修改影响报告。"""
+        return [
+            {**task, "params": dict(task.get("params", {}))}
+            for task in tasks
+        ]
+
     def _resolve_script_path(self, row):
         """解析持久化任务的当前脚本路径，兼容脚本在项目内移动。"""
         stored_path = row.get("script_path", "")
@@ -435,13 +546,14 @@ class TaskCenter:
     def save_group(self):
         """把当前队列保存为命名编队（已存在则提示覆盖）"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中，请先停止")
+            show_warning(self, "提示", "任务正在执行中，请先停止")
             return
         if not self.tasks:
-            messagebox.showwarning("提示", "当前队列为空，无法保存编队")
+            show_warning(self, "提示", "当前队列为空，无法保存编队")
             return
 
-        dlg = SaveGroupDialog(self.parent, title="保存为编队")
+        dlg = SaveGroupDialog(self, title="保存为编队")
+        dlg.exec()
         if dlg.result_name is None:  # 取消
             return
         name = dlg.result_name
@@ -449,12 +561,12 @@ class TaskCenter:
         if not name:
             return
         if name == GROUP_PLACEHOLDER:
-            messagebox.showwarning("提示", f"名称「{GROUP_PLACEHOLDER}」为保留字，请换一个")
+            show_warning(self, "提示", f"名称「{GROUP_PLACEHOLDER}」为保留字，请换一个")
             return
 
         existing = next((g for g in self.groups if g["name"] == name), None)
         if existing:
-            if not messagebox.askyesno("确认", f"已存在编队「{name}」，是否覆盖？"):
+            if not ask_yes_no(self, "确认", f"已存在编队「{name}」，是否覆盖？"):
                 return
             # 覆盖时：勾选「通用」才改为通用（client_id 置空）；否则保留原 client_id
             existing["tasks"] = [self._task_to_dict(t) for t in self.tasks]
@@ -476,19 +588,19 @@ class TaskCenter:
     def update_group(self):
         """把当前队列（含增删改后的结果）存回当前选中的编队"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中，请先停止")
+            show_warning(self, "提示", "任务正在执行中，请先停止")
             return
         name = self._current_group
         if not name:
-            messagebox.showwarning("提示", "请先在「编队」下拉中选择一个编队，再对其脚本进行编辑并保存")
+            show_warning(self, "提示", "请先在「编队」下拉中选择一个编队，再对其脚本进行编辑并保存")
             return
         group = next((g for g in self.groups if g["name"] == name), None)
         if not group:
-            messagebox.showwarning("提示", f"编队「{name}」不存在，请重新选择")
+            show_warning(self, "提示", f"编队「{name}」不存在，请重新选择")
             self._refresh_group_combo(GROUP_PLACEHOLDER)
             return
         if not self.tasks:
-            if not messagebox.askyesno("确认", f"当前队列为空，保存后将清空编队「{name}」，是否继续？"):
+            if not ask_yes_no(self, "确认", f"当前队列为空，保存后将清空编队「{name}」，是否继续？"):
                 return
         group["tasks"] = [self._task_to_dict(t) for t in self.tasks]
         self._save_groups()
@@ -499,14 +611,15 @@ class TaskCenter:
     def append_group(self):
         """弹窗选择另一编队，将其脚本追加到当前队列末尾（串联多个编队）"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中，请先停止")
+            show_warning(self, "提示", "任务正在执行中，请先停止")
             return
         visible = self._visible_groups()
         if not visible:
-            messagebox.showinfo("提示", "当前客户端下没有可用编队，请先「保存为编队」或勾选「显示全部」")
+            show_info(self, "提示", "当前客户端下没有可用编队，请先「保存为编队」或勾选「显示全部」")
             return
         # 用独立弹窗选择要追加的编队，避免改动当前下拉选择（否则会被覆盖）
-        picker = GroupPicker(self.parent, visible, title="追加编队")
+        picker = GroupPicker(self, visible, title="追加编队")
+        picker.exec()
         name = picker.result
         if not name:
             return
@@ -517,7 +630,8 @@ class TaskCenter:
         gid = group.get("client_id") or ""
         if gid and gid != self.controller.client_id:
             cur_name = get_client_name(self.controller.client_id) or self.controller.client_id or "未设置"
-            if not messagebox.askyesno(
+            if not ask_yes_no(
+                self,
                 "提示",
                 f"编队「{name}」属于客户端「{get_client_name(gid) or gid}」，\n"
                 f"而当前客户端是「{cur_name}」。\n\n"
@@ -539,7 +653,7 @@ class TaskCenter:
             })
             added += 1
         if added == 0:
-            messagebox.showinfo("提示", f"编队「{name}」中的脚本均已不存在，未追加")
+            show_info(self, "提示", f"编队「{name}」中的脚本均已不存在，未追加")
             return
         self._save()
         self._refresh()
@@ -551,15 +665,15 @@ class TaskCenter:
     def delete_group(self):
         """删除下拉选中的编队"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中，请先停止")
+            show_warning(self, "提示", "任务正在执行中，请先停止")
             return
-        name = self.group_combo.get()
+        name = self.group_combo.currentText()
         if not name or name == GROUP_PLACEHOLDER:
             return
         group = next((g for g in self.groups if g["name"] == name), None)
         if not group:
             return
-        if not messagebox.askyesno("确认", f"确定删除编队「{name}」？（仅删除编队，不影响当前队列）"):
+        if not ask_yes_no(self, "确认", f"确定删除编队「{name}」？（仅删除编队，不影响当前队列）"):
             return
         self.groups.remove(group)
         self._save_groups()
@@ -570,17 +684,17 @@ class TaskCenter:
     def rename_group(self):
         """重命名下拉选中的编队（保留 client_id 与任务，并同步更新引用它的定时任务）"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中，请先停止")
+            show_warning(self, "提示", "任务正在执行中，请先停止")
             return
-        name = self.group_combo.get()
+        name = self.group_combo.currentText()
         if not name or name == GROUP_PLACEHOLDER:
-            messagebox.showwarning("提示", "请先在「编队」下拉中选择一个编队")
+            show_warning(self, "提示", "请先在「编队」下拉中选择一个编队")
             return
         group = next((g for g in self.groups if g["name"] == name), None)
         if not group:
             return
         new_name = ask_string(
-            self.parent, "重命名编队", f"请输入编队「{name}」的新名称:"
+            self, "重命名编队", f"请输入编队「{name}」的新名称:"
         )
         if not new_name:
             return
@@ -590,10 +704,10 @@ class TaskCenter:
         if new_name == name:
             return
         if new_name == GROUP_PLACEHOLDER:
-            messagebox.showwarning("提示", f"名称「{GROUP_PLACEHOLDER}」为保留字，请换一个")
+            show_warning(self, "提示", f"名称「{GROUP_PLACEHOLDER}」为保留字，请换一个")
             return
         if any(g["name"] == new_name for g in self.groups):
-            messagebox.showwarning("提示", f"已存在编队「{new_name}」，请换一个名称")
+            show_warning(self, "提示", f"已存在编队「{new_name}」，请换一个名称")
             return
         group["name"] = new_name
         self._save_groups()
@@ -622,23 +736,23 @@ class TaskCenter:
     def add_selected(self):
         """把「当前分类」中选中的脚本加入队列（带参数快照）"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中，请先停止")
+            show_warning(self, "提示", "任务正在执行中，请先停止")
             return
 
         script = self.controller._get_selected_script()
         if not script:
-            messagebox.showwarning("提示", "请先在左侧列表中选择一个脚本")
+            show_warning(self, "提示", "请先在左侧列表中选择一个脚本")
             return
 
         if not os.path.exists(script["path"]):
-            messagebox.showerror("错误", f"脚本文件不存在:\n{script['path']}")
+            show_error(self, "错误", f"脚本文件不存在:\n{script['path']}")
             return
 
         # 下单需 Excel，但全选撤单/一键导出不需要
         category = self.controller.current_category
         if script_needs_excel(category, script["name"]):
             if not self.controller.xlsx_file.get():
-                messagebox.showwarning("提示", "该脚本需要先选择 Excel 配置文件")
+                show_warning(self, "提示", "该脚本需要先选择 Excel 配置文件")
                 return
 
         params = self.controller.collect_params()
@@ -658,10 +772,16 @@ class TaskCenter:
         self.gui._log(f"[任务中心] 已加入队列: {script['name']}（{category}）")
 
     def _selected_index(self):
-        sel = self.tree.selection()
-        if not sel:
+        item = self.tree.currentItem()
+        if item is None:
             return -1
-        return int(self.tree.index(sel[0]))
+        return self.tree.indexOfTopLevelItem(item)
+
+    def _select_row(self, index):
+        item = self.tree.topLevelItem(index)
+        if item is not None:
+            self.tree.setCurrentItem(item)
+            item.setSelected(True)
 
     def _move_up(self):
         if self.is_running:
@@ -672,7 +792,7 @@ class TaskCenter:
         self.tasks[i - 1], self.tasks[i] = self.tasks[i], self.tasks[i - 1]
         self._save()
         self._refresh()
-        self.tree.selection_set(self.tree.get_children()[i - 1])
+        self._select_row(i - 1)
         self._dirty = True
         self._update_group_hint()
 
@@ -685,7 +805,7 @@ class TaskCenter:
         self.tasks[i + 1], self.tasks[i] = self.tasks[i], self.tasks[i + 1]
         self._save()
         self._refresh()
-        self.tree.selection_set(self.tree.get_children()[i + 1])
+        self._select_row(i + 1)
         self._dirty = True
         self._update_group_hint()
 
@@ -707,7 +827,7 @@ class TaskCenter:
             return
         if not self.tasks:
             return
-        if messagebox.askyesno("确认", "确定清空任务队列？"):
+        if ask_yes_no(self, "确认", "确定清空任务队列？"):
             self.tasks = []
             self._save()
             self._refresh()
@@ -725,13 +845,15 @@ class TaskCenter:
         self.controller._drag_category = None
         self.controller._drag_module = None
         self.controller._drag_active = False
-        row = self.tree.identify_row(event.y)
-        if not row:
+        pos = self._event_viewport_pos(event)
+        index = self.tree.indexAt(pos).row()
+        if index < 0 or index >= len(self.tasks):
             self._drag_index = None
             return
-        self._drag_index = int(row)
+        self._drag_index = index
         self._drag_motion = False
-        self._drag_start_y = event.y
+        self._drag_start_pos = pos
+        self._drag_start_y = pos.y()
 
     def _on_drag_motion(self, event):
         """移动超过阈值即视为拖拽（避免与单击选择冲突）"""
@@ -743,14 +865,15 @@ class TaskCenter:
         )
         if getattr(ctrl, "_drag_active", False) and external_payload:
             if not self.is_running:
-                self._update_drop_indicator(event.y, at_end=True)
+                self._update_drop_indicator(self._tree_relative_y(event), at_end=True)
             return
         if self._drag_index is None or self.is_running:
             return
-        if abs(event.y - self._drag_start_y) < 6:
+        pos = self._event_viewport_pos(event)
+        if abs(pos.y() - self._drag_start_y) < 6:
             return
         self._drag_motion = True
-        self._update_drop_indicator(event.y)
+        self._update_drop_indicator(self._tree_relative_y(event))
 
     def _on_drag_end(self, event):
         """松手时根据落点重排队列"""
@@ -761,91 +884,86 @@ class TaskCenter:
         self._drag_index = None
         if not self._drag_motion or self.is_running:
             return
-        target = self._drop_target(event.y)
+        target = self._drop_target(self._tree_relative_y(event))
         if not target:
             return
         self._reorder(src, target[0], target[1])
 
     def _drop_target(self, y):
-        """返回 (目标下标, 是否落在目标行下半部)"""
-        children = self.tree.get_children()
-        if not children:
+        """返回 (目标下标, 是否落在目标行下半部)；y 为 tree 相对坐标。"""
+        count = self.tree.topLevelItemCount()
+        if not count:
             return None
-        row = self.tree.identify_row(y)
-        if not row:
-            try:
-                first_bbox = self.tree.bbox(children[0])
-                last_bbox = self.tree.bbox(children[-1])
-            except Exception:
+        viewport = self.tree.viewport()
+        viewport_y = self._viewport_y(y)
+        x = max(1, viewport.width() // 2)
+        item = self.tree.itemAt(QPoint(x, int(viewport_y)))
+        if item is None:
+            first = self.tree.topLevelItem(0)
+            last = self.tree.topLevelItem(count - 1)
+            first_rect = self.tree.visualRect(first)
+            last_rect = self.tree.visualRect(last)
+            if not first_rect.isValid() or not last_rect.isValid():
                 return None
-            # bbox 对不可见行返回空字符串，判空避免 IndexError
-            if not first_bbox or not last_bbox:
-                return None
-            if y < first_bbox[1]:
+            if viewport_y < first_rect.top():
                 return (0, False)
-            return (len(children) - 1, True)
-        tgt = int(row)
-        try:
-            bbox = self.tree.bbox(row)
-        except Exception:
-            return (tgt, False)
-        after = y > bbox[1] + bbox[3] / 2
-        return (tgt, after)
+            return (count - 1, True)
+        row = self.tree.indexOfTopLevelItem(item)
+        if row < 0:
+            return None
+        rect = self.tree.visualRect(item)
+        after = viewport_y > rect.top() + rect.height() / 2
+        return (row, after)
 
-    def _update_drop_indicator(self, y, at_end=False):
-        """在落点处显示一条插入指示线（y 相对 tree 坐标）
+    def _update_drop_indicator(self, y=None, at_end=False, module_or_category=None):
+        """在落点处显示一条插入指示线（y 为 tree 相对坐标）
 
         at_end=True 时固定显示在队列末尾（用于从脚本列表拖入：默认追加到末尾）。
+        兼容以位置参数或关键字传入 module_or_category：来自分类/模块拖入固定显示在末尾。
         """
-        children = self.tree.get_children()
-        if not children:
+        if isinstance(y, str) and module_or_category is None:
+            module_or_category = y
+            y = None
+        if module_or_category is not None:
+            at_end = True
+
+        viewport = self.tree.viewport()
+        viewport_y = self._viewport_y(y)
+        height = max(1, viewport.height())
+        count = self.tree.topLevelItemCount()
+
+        if not count:
             # 空队列也要给出明确的可放置反馈；此时释放会追加为第一项。
-            height = max(1, self.tree.winfo_height())
-            line_y = max(1, min(int(y), height - 2))
-            self.drop_indicator.place(x=0, y=line_y, relwidth=1.0, height=2)
-            return
-        if at_end:
-            try:
-                last = self.tree.bbox(children[-1])
-            except Exception:
-                self._hide_drop_indicator()
-                return
-            # bbox 对不可见行（被滚动出可视区）返回空字符串，判空避免 IndexError
-            if not last:
-                # 最后一行不可见：把指示线固定在可视区底部
-                last = (0, max(1, self.tree.winfo_height() - 2), 0, 0)
-            self.drop_indicator.place(x=0, y=last[1] + last[3], relwidth=1.0, height=2)
-            return
-        row = self.tree.identify_row(y)
-        if not row:
-            try:
-                first = self.tree.bbox(children[0])
-                last = self.tree.bbox(children[-1])
-            except Exception:
-                self._hide_drop_indicator()
-                return
-            # bbox 对不可见行返回空字符串，判空避免 IndexError
-            if not first or not last:
-                self._hide_drop_indicator()
-                return
-            line_y = first[1] if y < first[1] else (last[1] + last[3])
+            line_y = max(0, min(int(viewport_y), height - 2))
+        elif at_end:
+            last_rect = self.tree.visualRect(self.tree.topLevelItem(count - 1))
+            if not last_rect.isValid() or last_rect.bottom() >= height:
+                line_y = height - 2
+            else:
+                line_y = max(0, last_rect.bottom() + 1)
         else:
-            try:
-                bbox = self.tree.bbox(row)
-            except Exception:
-                self._hide_drop_indicator()
-                return
-            # identify_row 命中的行必然可见，bbox 一般不会为空；仍做防御
-            if not bbox:
-                self._hide_drop_indicator()
-                return
-            after = y > bbox[1] + bbox[3] / 2
-            line_y = (bbox[1] + bbox[3]) if after else bbox[1]
-        # tree 左上角即 list_frame(0,0)，指示线相对 master 放置
-        self.drop_indicator.place(x=0, y=line_y, relwidth=1.0, height=2)
+            item = self.tree.itemAt(QPoint(max(1, viewport.width() // 2), int(viewport_y)))
+            if item is None:
+                first_rect = self.tree.visualRect(self.tree.topLevelItem(0))
+                last_rect = self.tree.visualRect(self.tree.topLevelItem(count - 1))
+                if not first_rect.isValid() or not last_rect.isValid():
+                    self._hide_drop_indicator()
+                    return
+                line_y = first_rect.top() if viewport_y < first_rect.top() else last_rect.bottom() + 1
+            else:
+                rect = self.tree.visualRect(item)
+                after = viewport_y > rect.top() + rect.height() / 2
+                line_y = rect.bottom() + 1 if after else rect.top()
+            line_y = max(0, min(int(line_y), height - 2))
+
+        self.drop_indicator.setGeometry(0, int(line_y), max(1, viewport.width()), 2)
+        self.drop_indicator.raise_()
+        self.drop_indicator.show()
 
     def _hide_drop_indicator(self):
-        self.drop_indicator.place_forget()
+        indicator = getattr(self, "drop_indicator", None)
+        if indicator is not None:
+            indicator.hide()
 
     def _reorder(self, src, tgt, after):
         """将 src 移动到 tgt 位置（after 表示是否落在 tgt 行之后）"""
@@ -875,7 +993,7 @@ class TaskCenter:
         # 按对象身份定位（内容相同的重复项用 == 会命中第一个）
         for idx, t in enumerate(self.tasks):
             if t is item:
-                self.tree.selection_set(str(idx))
+                self._select_row(idx)
                 break
 
     # ====================== 从脚本列表拖入 ======================
@@ -982,12 +1100,12 @@ class TaskCenter:
         if self.is_running:
             return
         if not os.path.exists(script["path"]):
-            messagebox.showerror("错误", f"脚本文件不存在:\n{script['path']}")
+            show_error(self, "错误", f"脚本文件不存在:\n{script['path']}")
             return
         category = script.get("category") or self.controller.current_category
         if script_needs_excel(category, script["name"]):
             if not self.controller.xlsx_file.get():
-                messagebox.showwarning("提示", "该脚本需要先选择 Excel 配置文件")
+                show_warning(self, "提示", "该脚本需要先选择 Excel 配置文件")
                 return
         params = self.controller.collect_params()
         item = {
@@ -1009,21 +1127,22 @@ class TaskCenter:
         self._refresh()
         self._dirty = True
         self._update_group_hint()
-        self.tree.selection_set(str(new_pos))
+        self._select_row(new_pos)
         self.gui._log(f"[任务中心] 已加入队列: {script['name']}（{category}）")
 
     def _on_right_click(self, event):
-        """右键菜单：复制 / 上移 / 下移 / 删除 / 清空"""
+        """右键菜单：选中项切换条目 enabled 状态后，再 QMenu.exec(globalPos)"""
         if self.is_running:
             return
-        row = self.tree.identify_row(event.y)
-        if row:
-            self.tree.selection_set(row)
+        pos = self._event_viewport_pos(event)
+        item = self.tree.itemAt(pos)
+        if item is not None:
+            self.tree.setCurrentItem(item)
         has_sel = self._selected_index() >= 0
-        state = tk.NORMAL if has_sel else tk.DISABLED
-        for i in range(4):  # 复制 / 上移 / 下移 / 删除 需要选中项
-            self.menu.entryconfig(i, state=state)
-        self.menu.post(event.x_root, event.y_root)
+        for action in self._selection_actions:
+            action.setEnabled(has_sel)
+        globalPos = self._event_global_pos(event)
+        self.menu.exec(globalPos)
 
     def _ctx_copy(self):
         """复制选中任务为一项新任务（参数一并复制），插入到其下方"""
@@ -1044,7 +1163,7 @@ class TaskCenter:
         self._refresh()
         self._dirty = True
         self._update_group_hint()
-        self.tree.selection_set(str(i + 1))
+        self._select_row(i + 1)
 
     def _ctx_move_up(self):
         self._move_up()
@@ -1091,7 +1210,8 @@ class TaskCenter:
         if unspecified:
             detail += f"；{unspecified} 项未指定客户端（将按默认客户端运行）"
         cur_name = get_client_name(cur) or cur or "默认"
-        return messagebox.askyesno(
+        return ask_yes_no(
+            self,
             "客户端不一致",
             f"{detail}\n"
             f"而当前界面客户端是「{cur_name}」。\n\n"
@@ -1101,10 +1221,10 @@ class TaskCenter:
     def start(self):
         """开始顺序执行队列"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中")
+            show_warning(self, "提示", "任务正在执行中")
             return
         if not self.tasks:
-            messagebox.showwarning("提示", "任务队列为空，请先加入脚本")
+            show_warning(self, "提示", "任务队列为空，请先加入脚本")
             return
 
         # 客户端一致性检查：队列任务绑定的客户端与当前界面客户端不一致时提示。
@@ -1128,7 +1248,7 @@ class TaskCenter:
             )
         except OSError as exc:
             self.is_running = False
-            messagebox.showerror("报告中心", f"无法创建报告批次:\n{exc}")
+            show_error(self, "报告中心", f"无法创建报告批次:\n{exc}")
             return
 
         self._set_running_ui(True)
@@ -1154,39 +1274,81 @@ class TaskCenter:
         收尾后自动恢复用户原来的队列。
         """
         if self.is_running or self.controller.runner.is_running:
+            self._rollback_settings_batch_only(settings_batch, tasks or [])
             return False
         if not tasks:
+            self._rollback_settings_batch_only(settings_batch, tasks or [])
             return False
 
         self._transient_tasks = []
-        for task in tasks:
-            item = dict(task)
-            item["params"] = dict(task.get("params", {}))
-            item["status"] = self.ST_PENDING
-            item.pop("return_code", None)
-            item.pop("elapsed", None)
-            item.pop("error", None)
-            self._transient_tasks.append(item)
-        self._transient_on_complete = on_complete
-        self._transient_on_progress = on_progress
-        self._transient_label = label
-        self._settings_batch = settings_batch
+        try:
+            for task in tasks:
+                item = dict(task)
+                item["params"] = dict(task.get("params", {}))
+                item["status"] = self.ST_PENDING
+                item.pop("return_code", None)
+                item.pop("elapsed", None)
+                item.pop("error", None)
+                self._transient_tasks.append(item)
+            self._transient_on_complete = on_complete
+            self._transient_on_progress = on_progress
+            self._transient_label = label
+            self._settings_batch = settings_batch
 
-        self.is_running = True
-        self._stop = False
-        self._has_started = True
-        self._current_index = -1
+            self.is_running = True
+            self._stop = False
+            self._has_started = True
+            self._current_index = -1
 
-        active = self._active_tasks()
-        self._set_running_ui(True)
-        self._refresh()
-        self.gui._log("\n" + "=" * 60)
-        self.gui._log(f"[{label}] 开始顺序执行，共 {len(active)} 个任务")
-        self.gui._set_status(f"{label}: 0/{len(active)} 准备就绪", running=True)
-        self.controller.run_task_center(self)
+            active = self._active_tasks()
+            self._set_running_ui(True)
+            self._refresh()
+            self.gui._log("\n" + "=" * 60)
+            self.gui._log(f"[{label}] 开始顺序执行，共 {len(active)} 个任务")
+            self.gui._set_status(f"{label}: 0/{len(active)} 准备就绪", running=True)
+            self.controller.run_task_center(self)
+        except Exception as exc:
+            self._rollback_transient_start(
+                settings_batch, self._active_tasks(), str(exc), label
+            )
+            return False
         return True
 
+    def _rollback_settings_batch_only(self, batch, tasks):
+        """启动失败但任务中心未进入运行状态时，仅按停止结果收尾外部批次。"""
+        if batch is None:
+            return
+        try:
+            self.controller.update_settings_batch(
+                batch, self._snapshot(tasks), final=True, stopped=True
+            )
+        except Exception as exc:
+            self.gui._log(f"[任务中心] 临时队列批次回滚失败: {exc}")
+
+    def _rollback_transient_start(self, batch, active, reason, label):
+        """临时队列启动异常：按停止结果收尾批次，恢复用户队列与按钮状态。"""
+        if batch is not None:
+            try:
+                self.controller.update_settings_batch(
+                    batch, self._snapshot(active), final=True, stopped=True
+                )
+            except Exception as exc:
+                self.gui._log(f"[任务中心] 临时队列批次回滚失败: {exc}")
+        self.is_running = False
+        self._stop = False
+        self._transient_tasks = None
+        self._transient_on_complete = None
+        self._transient_on_progress = None
+        self._transient_label = ""
+        self._settings_batch = None
+        self._set_running_ui(False)
+        self._refresh()
+        self.gui._log(f"[{label}] 启动失败: {reason}")
+
     def _on_stop(self):
+        ui_call(self._apply_stop)
+
+    def _apply_stop(self):
         if not self.is_running:
             return
         self._stop = True
@@ -1208,10 +1370,10 @@ class TaskCenter:
     def resume(self):
         """继续执行：从第一个未完成任务（已停止 / 等待）开始恢复执行"""
         if self.is_running:
-            messagebox.showwarning("提示", "任务正在执行中")
+            show_warning(self, "提示", "任务正在执行中")
             return
         if not self.tasks:
-            messagebox.showwarning("提示", "任务队列为空，请先加入脚本")
+            show_warning(self, "提示", "任务队列为空，请先加入脚本")
             return
 
         # 找到第一个未完成的任务下标（已停止的任务会被重新执行）
@@ -1221,7 +1383,7 @@ class TaskCenter:
                 start_idx = i
                 break
         if start_idx is None:
-            messagebox.showinfo("提示", "所有任务均已完成，无需继续执行")
+            show_info(self, "提示", "所有任务均已完成，无需继续执行")
             return
 
         self.is_running = True
@@ -1239,7 +1401,7 @@ class TaskCenter:
                 )
             except OSError as exc:
                 self.is_running = False
-                messagebox.showerror("报告中心", f"无法创建报告批次:\n{exc}")
+                show_error(self, "报告中心", f"无法创建报告批次:\n{exc}")
                 return
         else:
             self.controller.resume_settings_batch(
@@ -1258,7 +1420,13 @@ class TaskCenter:
         self.controller.run_task_center(self)
 
     def run_next(self):
-        """由 controler 在主线程回调：执行下一个未执行任务；无则收尾"""
+        """由 controller 回调：执行下一个未执行任务；无则收尾。
+
+        统一经 ui_call 投递，确保 runner 后台线程触发时 UI 更新仍在主线程。
+        """
+        ui_call(self._run_next)
+
+    def _run_next(self):
         tasks = self._active_tasks()
         if self._stop:
             self._finish_all("已停止（用户手动）")
@@ -1281,7 +1449,7 @@ class TaskCenter:
 
         # 写 history 记录
         self._record_id = self.gui.history.add_record(item["script_name"], item["category"])
-        self.gui._refresh_history()
+        self.controller._refresh_history()
 
         # 计算下一个任务的分类（用于决定交易系统设置窗口是否保留）
         if self._current_index + 1 < len(tasks):
@@ -1293,7 +1461,10 @@ class TaskCenter:
         self.controller.execute_task_item(item, self._record_id, next_category)
 
     def on_finish(self, return_code, elapsed, item):
-        """单个任务结束回调：更新状态后执行下一个"""
+        """单个任务结束回调：更新状态后执行下一个（统一切回 UI 线程）"""
+        ui_call(self._on_finish, return_code, elapsed, item)
+
+    def _on_finish(self, return_code, elapsed, item):
         tasks = self._active_tasks()
         if self._current_index < 0 or self._current_index >= len(tasks):
             return
@@ -1322,10 +1493,10 @@ class TaskCenter:
                 elapsed, detail
             )
             self._record_id = None
-            self.gui._refresh_history()
 
         if self._transient_tasks is None:
             self._save()
+        self.controller._refresh_history()
         self._refresh()
         if self._transient_on_progress:
             try:
@@ -1337,7 +1508,10 @@ class TaskCenter:
         self.run_next()
 
     def on_error(self, exc, item):
-        """单个任务异常回调"""
+        """单个任务异常回调（统一切回 UI 线程）"""
+        ui_call(self._on_error, exc, item)
+
+    def _on_error(self, exc, item):
         tasks = self._active_tasks()
         if self._current_index < 0 or self._current_index >= len(tasks):
             return
@@ -1354,10 +1528,10 @@ class TaskCenter:
                 detail=str(exc)
             )
             self._record_id = None
-            self.gui._refresh_history()
 
         if self._transient_tasks is None:
             self._save()
+        self.controller._refresh_history()
         self._refresh()
         if self._transient_on_progress:
             try:
@@ -1370,14 +1544,12 @@ class TaskCenter:
 
     def _finish_all(self, msg):
         active = self._active_tasks()
-        snapshot = [
-            {**task, "params": dict(task.get("params", {}))}
-            for task in active
-        ]
+        snapshot = self._snapshot(active)
         stopped = self._stop
         on_complete = self._transient_on_complete
         transient_label = self._transient_label
 
+        # 批次完成必须先落报告，再复位 UI/状态，最后通知临时队列调用方
         self.controller.update_settings_batch(
             self._settings_batch,
             snapshot,
@@ -1407,65 +1579,66 @@ class TaskCenter:
 
     # ====================== UI 辅助 ======================
     def _set_running_ui(self, running):
-        """切换运行/非运行时的按钮可用状态（由 controller 主线程调用）"""
-        # 工具条按钮
-        for child in self.parent.winfo_children():
-            if isinstance(child, ttk.Frame):
-                for b in child.winfo_children():
-                    if isinstance(b, ttk.Button):
-                        txt = b.cget("text")
-                        if txt == "开始顺序执行":
-                            b.config(state=tk.DISABLED if running else tk.NORMAL)
-                        elif txt == "停止":
-                            b.config(state=tk.NORMAL if running else tk.DISABLED)
-                        elif txt == "继续执行":
-                            if running or not self._has_started:
-                                b.config(state=tk.DISABLED)
-                            else:
-                                b.config(state=tk.NORMAL if self._has_remaining() else tk.DISABLED)
+        """切换运行/非运行时的按钮可用状态（显式保存按钮引用，不遍历文案）"""
+        self.btn_start.setEnabled(not running)
+        self.btn_stop.setEnabled(running)
+        if running or not self._has_started:
+            self.btn_resume.setEnabled(False)
+        else:
+            self.btn_resume.setEnabled(self._has_remaining())
+
+        for btn in (
+            self.btn_add_selected, self.btn_move_up, self.btn_move_down,
+            self.btn_delete, self.btn_clear,
+        ):
+            btn.setEnabled(not running)
 
         # 编队控件：运行中禁用，非运行恢复
-        self.group_combo.config(state=tk.DISABLED if running else "readonly")
-        gstate = tk.DISABLED if running else tk.NORMAL
-        self.btn_save_group.config(state=gstate)
-        self.btn_append_group.config(state=gstate)
+        self.group_combo.setEnabled(not running)
+        self.btn_save_group.setEnabled(not running)
+        self.btn_append_group.setEnabled(not running)
         if running:
-            self.btn_update_group.config(state=tk.DISABLED)
-            self.btn_del_group.config(state=tk.DISABLED)
+            self.btn_update_group.setEnabled(False)
+            self.btn_del_group.setEnabled(False)
+            self.btn_rename_group.setEnabled(False)
         else:
             self._refresh_group_controls()
 
     def _refresh(self):
         """刷新队列列表（主线程调用）"""
         tasks = self._active_tasks()
-        self.tree.delete(*self.tree.get_children())
+        self.tree.clear()
         status_tag = {
-            self.ST_PENDING: "pending",
-            self.ST_RUNNING: "running",
-            self.ST_SUCCESS: "success",
-            self.ST_FAILED: "failed",
-            self.ST_ERROR: "error",
-            self.ST_STOPPED: "stopped",
+            self.ST_PENDING: "#808080",
+            self.ST_RUNNING: "#0000FF",
+            self.ST_SUCCESS: "#008000",
+            self.ST_FAILED: "#f44747",
+            self.ST_ERROR: "#f44747",
+            self.ST_STOPPED: "#BDB76B",
         }
         done = 0
         for idx, t in enumerate(tasks):
-            tag = status_tag.get(t["status"], "")
-            tree_idx = str(idx)
-            self.tree.insert(
-                "", tk.END, iid=tree_idx,
-                values=(idx + 1, t["script_name"], t["category"], t["status"]),
-                tags=(tag,) if tag else (),
-            )
+            color = status_tag.get(t["status"])
+            item = QTreeWidgetItem([
+                str(idx + 1), t["script_name"], t["category"], t["status"]
+            ])
+            item.setTextAlignment(0, Qt.AlignmentFlag.AlignCenter)
+            item.setTextAlignment(3, Qt.AlignmentFlag.AlignCenter)
+            if color:
+                brush = QBrush(QColor(color))
+                for col in range(self.tree.columnCount()):
+                    item.setForeground(col, brush)
+            self.tree.addTopLevelItem(item)
             if t["status"] in (self.ST_SUCCESS, self.ST_FAILED, self.ST_ERROR, self.ST_STOPPED):
                 done += 1
 
         if self.is_running:
-            self.summary_label.config(
-                text=f"队列: {len(tasks)} 项 | 进度 {self._current_index + 1}/{len(tasks)}"
+            self.summary_label.setText(
+                f"队列: {len(tasks)} 项 | 进度 {self._current_index + 1}/{len(tasks)}"
             )
         else:
-            self.summary_label.config(
-                text=f"队列: {len(tasks)} 项 | 已完成 {done} 项"
+            self.summary_label.setText(
+                f"队列: {len(tasks)} 项 | 已完成 {done} 项"
             )
 
     # ====================== 持久化 ======================
@@ -1481,7 +1654,7 @@ class TaskCenter:
             with open(self.file_path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as e:
-            self.gui.logger.error(f"任务中心保存失败: {e}")
+            self.gui._log(f"任务中心保存失败: {e}")
 
     def _load(self):
         if os.path.exists(self.file_path):

@@ -4,23 +4,19 @@
 =========================================
 职责:
   - PyInstaller 打包环境检测与「脚本运行器模式」引导
-  - 创建主窗口并启动 Tk 事件循环
+  - 默认启动完整 PySide6 工具（不再提供 --tk 回退）
 
 运行环境:
-    pip install pywinauto openpyxl pandas
+    pip install -r requirements.txt
 
 使用方法:
-    1. 打开钱龙旗舰版，登录交易账号
-    2. 运行本GUI工具
-    3. 通过菜单选择功能分类，选择脚本，配置参数后执行
+    python GUI自动化工具2/main.py           # 启动完整 PySide6 工具
 """
 
 import sys
 import os
 import ctypes
 import subprocess
-
-import tkinter as tk
 
 from config import (
     IS_FROZEN,
@@ -30,7 +26,6 @@ from config import (
     load_user_config,
     migrate_legacy_user_data,
 )
-from gui.main_window import AutomationGUI
 
 
 def _is_admin() -> bool:
@@ -148,34 +143,6 @@ def _run_script_mode():
     sys.exit(0)
 
 
-def _enable_dpi_awareness():
-    """启用系统级 DPI 感知，避免高分屏下界面（含复选框等控件）模糊、过小。
-
-    必须在创建任何窗口之前调用，否则会因已初始化而失败。
-    """
-    try:
-        # SYSTEM_DPI_AWARE：按系统 DPI 感知，Tk 内容再配合 tk scaling 放大
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-def _apply_tk_scaling(root):
-    """按系统 DPI 调整 Tk 缩放比例，保证字体与控件在高分屏下清晰可读。"""
-    try:
-        dpi = ctypes.windll.user32.GetDpiForSystem()
-    except Exception:
-        dpi = 96
-    try:
-        if dpi and dpi != 96:
-            root.tk.call("tk", "scaling", dpi / 72.0)
-    except Exception:
-        pass
-
-
 def _migrate_user_data_once() -> None:
     """把老版本程序目录里的用户数据搬到 %LOCALAPPDATA%（幂等）。
 
@@ -192,11 +159,24 @@ def _migrate_user_data_once() -> None:
 
 
 def main():
-    _enable_dpi_awareness()
-    root = tk.Tk()
-    _apply_tk_scaling(root)
-    app = AutomationGUI(root)
-    root.mainloop()
+    """启动完整 PySide6 主窗口。"""
+    # PySide6 的签名加载器会在导入时检查新增模块；若先加载 Qt，再让 pandas
+    # 经 dateutil/six.moves 进入，会触发 six 元路径导入器检查异常。
+    # 这里在 Qt 之前预加载 pandas；未安装时按可选依赖静默跳过。
+    try:
+        import pandas as _pandas  # noqa: F401
+    except ImportError:
+        pass
+
+    from PySide6.QtWidgets import QApplication
+    from gui.main_window import AutomationGUI
+    from gui.theme import apply_theme
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    apply_theme(app)
+    window = AutomationGUI()
+    window.show()
+    return app.exec()
 
 
 if __name__ == "__main__":
@@ -206,4 +186,4 @@ if __name__ == "__main__":
     _migrate_user_data_once()
     if _relaunch_as_admin_if_required():
         sys.exit(0)
-    main()
+    sys.exit(main())
