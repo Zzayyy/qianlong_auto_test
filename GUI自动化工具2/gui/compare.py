@@ -2,49 +2,64 @@
 """结果比对标签页
 ====================
 UI 功能：
-  - 支持两种比对模式（右上角单选切换）：
+  - 支持两种比对模式（单选切换）：
       * 文件夹比对：上传两个文件夹（基准 / 对照），对其中文件名一致的文件做内容比对
       * 文件比对：直接上传两个文件（基准 / 对照）做一对一比对，无需放进文件夹
   - 上传通过「浏览」按钮选择（按模式弹出文件夹/文件对话框），
-    若已安装 tkinterdnd2 也支持直接拖入（文件夹模式拖入文件夹，文件模式拖入文件）
+    也支持把文件或文件夹直接拖到对应上传区
   - 内容比对（.xls/.xlsx 行级比对，其余类型做哈希比对），比对进度实时反馈，
-    结果以树形列表呈现（一致 / 不一致 / 仅基准 / 仅对照 / 错误）
+    结果以表格呈现（一致 / 不一致 / 仅基准 / 仅对照 / 错误）
   - 全部比对完成后，输出一份总结报告（可导出为 txt 文件，也可直接查看）
 
 设计：
   - 与 TaskCenter / SchedulerPanel 同构：ComparePanel(parent, controller)
-  - 上传以「浏览」按钮作为最可靠入口；
-    拖入使用 tkinterdnd2（第三方库，非必需），不依赖 ctypes WNDPROC 子类化 ——
-    后者在 Tk 子窗口上极不稳定，容易导致界面渲染/点击崩溃。
-  - 比对在后台线程执行，避免大文件夹卡死界面。
+  - 上传以「浏览」按钮作为最可靠入口；拖放使用 Qt 原生 MIME URL 数据，
+    不依赖任何额外第三方扩展
+  - 比对在后台线程执行，避免大文件夹卡死界面；线程回写 UI 统一走 ui_call
 """
 
 import os
 import threading
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor, QFont
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QDialog,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QRadioButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from core import compare as cmp
 from gui.shell_open import open_path
+from gui.qt_compat import (
+    BooleanVar,
+    StringVar,
+    get_existing_directory,
+    get_open_file,
+    get_save_file,
+    show_error,
+    show_info,
+    show_warning,
+    ui_call,
+)
 
 
-# ====================== 可选拖入支持（tkinterdnd2） ======================
-# 拖入通过 tkinterdnd2 实现（pip install tkinterdnd2），完全避免 ctypes WNDPROC
-# 子类化带来的稳定性问题。若未安装，仅保留「浏览」按钮，功能不受影响。
-_HAS_DND = False
-try:
-    from tkinterdnd2 import DND_FILES, TkinterDnD
-    _HAS_DND = True
-except ImportError:
-    pass
+class ComparePanel(QWidget):
+    """结果比对面板（挂在主窗口右侧标签容器的「结果比对」页）"""
 
-_IS_WIN = (os.name == "nt")
-
-
-class ComparePanel:
-    """结果比对待办面板（挂在主窗口右侧 Notebook 的「结果比对」标签页）"""
-
-    # 结果状态 -> (树标签, 配色)
+    # 结果状态 -> (树标签, 配色名)
     TAGS = {
         "equal": ("一致", "c_equal"),
         "diff": ("不一致", "c_diff"),
@@ -53,139 +68,150 @@ class ComparePanel:
         "error": ("错误", "c_diff"),
     }
 
+    _TAG_COLORS = {
+        "c_equal": "#008000",
+        "c_diff": "#f44747",
+        "c_only": "#FF8C00",
+    }
+
     def __init__(self, parent, controller):
+        super().__init__(parent)
         self.parent = parent
         self.controller = controller
         self.gui = controller.gui
 
-        self.folder_a = tk.StringVar(value="")
-        self.folder_b = tk.StringVar(value="")
-        self.recursive = tk.BooleanVar(value=False)
-        self.ignore_order = tk.BooleanVar(value=True)
+        self.folder_a = StringVar(value="")
+        self.folder_b = StringVar(value="")
+        self.recursive = BooleanVar(value=False)
+        self.ignore_order = BooleanVar(value=True)
         # 比对模式：folder=文件夹比对（原有） / file=单文件比对
-        self.mode = tk.StringVar(value="folder")
+        self.mode = StringVar(value="folder")
 
         self.data = None          # 最近一次比对结果结构
         self._running = False
-        self._dnd_initialized = False  # tkinterdnd2 只需初始化一次
-        self._zones = {}          # side -> {"frame":..., "label":...}，供模式切换时更新标题/提示
+        self._zones = {}          # side -> {"frame":..., "label":..., "edit":...}
 
+        self.setAcceptDrops(True)
         self._build_ui()
 
     # ====================== UI 构建 ======================
     def _build_ui(self):
-        parent = self.parent
-        # 窗口缩小时布局策略：上传区/选项行/总结框固定高度（weight=0），
-        # 只有「比对结果」表格行可伸缩（weight=1）且带最小高度，
-        # 保证缩小窗口后表格始终可见、不会被压缩到消失。
-        parent.grid_rowconfigure(0, weight=0)
-        parent.grid_rowconfigure(1, weight=0)
-        parent.grid_rowconfigure(2, weight=1, minsize=140)
-        parent.grid_rowconfigure(3, weight=0)
-        parent.grid_columnconfigure(0, weight=1)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(5, 5, 5, 5)
+        root.setSpacing(5)
 
-        # —— 顶部：两个文件夹上传区（并排）——
-        top = ttk.Frame(parent)
-        top.grid(row=0, column=0, sticky="ew", pady=(0, 6))
-        top.columnconfigure(0, weight=1)
-        top.columnconfigure(1, weight=1)
-
-        self._build_drop_zone(top, 0, "a")
-        self._build_drop_zone(top, 1, "b")
+        # —— 顶部：两个上传区（并排）——
+        top = QWidget(self)
+        top_layout = QHBoxLayout(top)
+        top_layout.setContentsMargins(0, 0, 0, 0)
+        top_layout.setSpacing(6)
+        self._build_drop_zone(top_layout, 0, "a")
+        self._build_drop_zone(top_layout, 1, "b")
+        root.addWidget(top)
 
         # —— 选项 + 操作按钮（两行布局）——
         # row 0: 选项（单选/复选框，独占整行宽度，再窄也不会被裁）
         # row 1: 状态(左, 伸缩) | 按钮(右, 固定)
-        # 解决：单行三列 grid 在窗口较窄时，"忽略行顺序"复选框仍被挤掉看不见。
-        ctrl = ttk.Frame(parent)
-        ctrl.grid(row=1, column=0, sticky="ew", pady=(0, 6))
-        ctrl.columnconfigure(0, weight=1)
+        opts = QWidget(self)
+        opts_layout = QHBoxLayout(opts)
+        opts_layout.setContentsMargins(0, 0, 0, 0)
+        opts_layout.setSpacing(8)
 
-        # row 0: 比对模式与选项（独占整行，所有选项都能完整显示）
-        opts = ttk.Frame(ctrl)
-        opts.grid(row=0, column=0, sticky="w")
-        ttk.Radiobutton(opts, text="文件夹比对", value="folder", variable=self.mode,
-                        command=self._on_mode_change).pack(side=tk.LEFT)
-        ttk.Radiobutton(opts, text="文件比对", value="file", variable=self.mode,
-                        command=self._on_mode_change).pack(side=tk.LEFT, padx=(0, 8))
-        self.recursive_btn = ttk.Checkbutton(opts, text="递归子目录", variable=self.recursive)
-        self.recursive_btn.pack(side=tk.LEFT, padx=(0, 8))
-        ttk.Checkbutton(opts, text="忽略行顺序（按内容比对）", variable=self.ignore_order).pack(side=tk.LEFT, padx=(0, 8))
+        self.folder_radio = QRadioButton("文件夹比对", opts)
+        self.folder_radio.setChecked(self.mode.get() == "folder")
+        self.folder_radio.toggled.connect(
+            lambda checked: self._on_mode_radio(checked, "folder"))
+        opts_layout.addWidget(self.folder_radio)
 
-        # row 1: 状态(左) + 按钮(右)，用子框 bot 再分两列
-        bot = ttk.Frame(ctrl)
-        bot.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-        bot.columnconfigure(0, weight=1)  # 状态列: 吃剩余空间
-        bot.columnconfigure(1, weight=0)  # 按钮列: 固定在最右
+        self.file_radio = QRadioButton("文件比对", opts)
+        self.file_radio.setChecked(self.mode.get() == "file")
+        self.file_radio.toggled.connect(
+            lambda checked: self._on_mode_radio(checked, "file"))
+        opts_layout.addWidget(self.file_radio)
 
-        self.status_label = ttk.Label(bot, text="就绪", foreground="gray")
-        self.status_label.grid(row=0, column=0, sticky="w")
+        self.recursive_btn = QCheckBox("递归子目录", opts)
+        self.recursive_btn.setChecked(self.recursive.get())
+        self.recursive_btn.toggled.connect(self.recursive.set)
+        opts_layout.addWidget(self.recursive_btn)
 
-        btns = ttk.Frame(bot)
-        btns.grid(row=0, column=1, sticky="e")
-        self.export_btn = ttk.Button(btns, text="导出报告", command=self._on_export, width=12, state=tk.DISABLED)
-        self.export_btn.pack(side=tk.LEFT, padx=(0, 4))
-        self.compare_btn = ttk.Button(btns, text="开始比对", command=self._on_compare, width=12)
-        self.compare_btn.pack(side=tk.LEFT)
+        ignore_btn = QCheckBox("忽略行顺序（按内容比对）", opts)
+        ignore_btn.setChecked(self.ignore_order.get())
+        ignore_btn.toggled.connect(self.ignore_order.set)
+        opts_layout.addWidget(ignore_btn)
+        opts_layout.addStretch(1)
+        root.addWidget(opts)
+
+        bot = QWidget(self)
+        bot_layout = QHBoxLayout(bot)
+        bot_layout.setContentsMargins(0, 0, 0, 0)
+        bot_layout.setSpacing(6)
+
+        self.status_label = QLabel("就绪", bot)
+        self.status_label.setObjectName("hintLabel")
+        bot_layout.addWidget(self.status_label, 1)
+
+        self.export_btn = QPushButton("导出报告", bot)
+        self.export_btn.setFixedWidth(90)
+        self.export_btn.setEnabled(False)
+        self.export_btn.clicked.connect(self._on_export)
+        bot_layout.addWidget(self.export_btn)
+
+        self.compare_btn = QPushButton("开始比对", bot)
+        self.compare_btn.setFixedWidth(90)
+        self.compare_btn.clicked.connect(self._on_compare)
+        bot_layout.addWidget(self.compare_btn)
+        root.addWidget(bot)
 
         # —— 结果列表 ——
-        list_frame = ttk.LabelFrame(parent, text="比对结果", padding="6")
-        list_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 6))
+        result_box = QGroupBox("比对结果", self)
+        result_layout = QVBoxLayout(result_box)
+        result_layout.setContentsMargins(6, 6, 6, 6)
+        result_layout.setSpacing(4)
 
-        # 嵌套内框：tree + v_scroll 在内框并排，h_scroll 放在 list_frame 底部横跨整宽
-        tree_box = ttk.Frame(list_frame)
-        tree_box.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.tree = QTableWidget(0, 6, result_box)
+        self.tree.setHorizontalHeaderLabels(
+            ["文件名", "类型", "基准(A)", "对照(B)", "比对结果", "摘要"])
+        self.tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.verticalHeader().setVisible(False)
 
-        columns = ("name", "type", "a", "b", "result", "summary")
-        self.tree = ttk.Treeview(tree_box, columns=columns, show="headings",
-                                 height=12, selectmode=tk.BROWSE)
-        self.tree.heading("name", text="文件名")
-        self.tree.heading("type", text="类型")
-        self.tree.heading("a", text="基准(A)")
-        self.tree.heading("b", text="对照(B)")
-        self.tree.heading("result", text="比对结果")
-        self.tree.heading("summary", text="摘要")
-        # 列对齐与固定宽度（窗口过窄时各列保持此宽度，自然产生横向溢出，通过底部滚动条查看）
-        self.tree.column("name", stretch=False, anchor=tk.W, width=75)
-        self.tree.column("type", stretch=False, anchor=tk.CENTER, width=50)
-        self.tree.column("a", stretch=False, anchor=tk.CENTER, width=48)
-        self.tree.column("b", stretch=False, anchor=tk.CENTER, width=48)
-        self.tree.column("result", stretch=False, anchor=tk.CENTER, width=60)
-        self.tree.column("summary", stretch=True, anchor=tk.W, width=200)
-
-        self.tree.tag_configure("c_equal", foreground="#008000")
-        self.tree.tag_configure("c_diff", foreground="#f44747")
-        self.tree.tag_configure("c_only", foreground="#FF8C00")
-
-        v_scroll = ttk.Scrollbar(tree_box, orient=tk.VERTICAL, command=self.tree.yview)
-        h_scroll = ttk.Scrollbar(list_frame, orient=tk.HORIZONTAL, command=self.tree.xview)
-        self.tree.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
-
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        v_scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        h_scroll.pack(side=tk.BOTTOM, fill=tk.X)
-
-        # 鼠标滚轮优化：悬停即可垂直滚动；Shift+滚轮横向滚动（返回 "break" 阻止重复触发）
-        def _on_mousewheel(event):
-            # 用位掩码判断 Shift（tk.SHIFT 在本环境可能不存在，直接抛 AttributeError）
-            if event.state & 0x1:
-                self.tree.xview_scroll(-1 * (event.delta // 120), "units")
-            else:
-                self.tree.yview_scroll(-1 * (event.delta // 120), "units")
-            return "break"
-        self.tree.bind("<MouseWheel>", _on_mousewheel)
-        tree_box.bind("<MouseWheel>", _on_mousewheel)
-        list_frame.bind("<MouseWheel>", _on_mousewheel)
+        header = self.tree.horizontalHeader()
+        # 列对齐与固定宽度（窗口过窄时各列保持此宽度，自然产生横向溢出）
+        aligns = (
+            Qt.AlignmentFlag.AlignLeft,
+            Qt.AlignmentFlag.AlignCenter,
+            Qt.AlignmentFlag.AlignCenter,
+            Qt.AlignmentFlag.AlignCenter,
+            Qt.AlignmentFlag.AlignCenter,
+            Qt.AlignmentFlag.AlignLeft,
+        )
+        self._cell_aligns = aligns
+        for col in range(5):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+        for col, width in enumerate((75, 50, 48, 48, 60, 200)):
+            self.tree.setColumnWidth(col, width)
+        result_layout.addWidget(self.tree, 1)
+        root.addWidget(result_box, 1)
 
         # 双击查看单文件差异详情
-        self.tree.bind('<Double-Button-1>', self._on_row_double)
+        self.tree.itemDoubleClicked.connect(self._on_row_double)
 
         # —— 底部总结 ——
-        sum_frame = ttk.LabelFrame(parent, text="总结", padding="6")
-        sum_frame.grid(row=3, column=0, sticky="ew")
-        self.summary_text = tk.Text(sum_frame, height=5, wrap=tk.WORD, state=tk.DISABLED,
-                                   font=("Consolas", 9))
-        self.summary_text.pack(fill=tk.X)
+        sum_box = QGroupBox("总结", self)
+        sum_layout = QVBoxLayout(sum_box)
+        sum_layout.setContentsMargins(6, 6, 6, 6)
+        self.summary_text = QPlainTextEdit(sum_box)
+        self.summary_text.setReadOnly(True)
+        self.summary_text.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        summary_font = QFont("Consolas", 9)
+        summary_font.setStyleHint(QFont.StyleHint.Monospace)
+        self.summary_text.setFont(summary_font)
+        self.summary_text.setFixedHeight(110)
+        sum_layout.addWidget(self.summary_text)
+        root.addWidget(sum_box)
 
     # ====================== 上传区（文件夹 / 文件） ======================
     def _zone_title(self, side):
@@ -203,98 +229,121 @@ class ComparePanel:
             return "\U0001F4C4 把文件拖到这里"
         return "\U0001F4C1 把文件夹拖到这里"
 
-    def _build_drop_zone(self, parent, col, side):
-        """构建一个上传区（文件夹或文件）：浏览按钮 + 可选拖入区。"""
-        outer = ttk.LabelFrame(parent, text=self._zone_title(side), padding="6")
-        outer.grid(row=0, column=col, sticky="nsew", padx=4)
+    def _build_drop_zone(self, layout, col, side):
+        """构建一个上传区（文件夹或文件）：浏览按钮 + 拖入区。"""
+        outer = QGroupBox(self._zone_title(side), self)
+        outer.setAcceptDrops(False)
+        layout.addWidget(outer, 1)
 
-        # 路径显示 + 浏览按钮（最可靠的上传入口）
-        row1 = ttk.Frame(outer)
-        row1.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
-        # 先放「浏览」按钮并固定其右侧空间，再让路径框填充剩余宽度，
-        # 这样无论路径多长，「浏览」按钮始终可见
-        ttk.Button(row1, text="浏览", width=8,
-                  command=lambda s=side: self._browse(s)).pack(side=tk.RIGHT, padx=(4, 0))
+        zone_layout = QVBoxLayout(outer)
+        zone_layout.setContentsMargins(6, 6, 6, 6)
+        zone_layout.setSpacing(4)
+
+        # 路径显示 + 浏览按钮（先固定按钮宽度，路径框填充剩余空间）
+        row1 = QWidget(outer)
+        row1_layout = QHBoxLayout(row1)
+        row1_layout.setContentsMargins(0, 0, 0, 0)
+        row1_layout.setSpacing(4)
         var = self.folder_a if side == "a" else self.folder_b
-        entry = ttk.Entry(row1, textvariable=var, state="readonly", width=40)
-        entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-        # 拖入提示区（纯展示，不覆盖任何窗口过程）
-        hint_text = self._zone_hint()
-        if _HAS_DND and not self._dnd_initialized:
-            # tkinterdnd2 只需初始化一次，对 root 调用
-            try:
-                TkinterDnD.require(self.gui.root)
-                self._dnd_initialized = True
-            except Exception:
-                pass
+        edit = QLineEdit(row1)
+        edit.setReadOnly(True)
+        edit.setAcceptDrops(False)
+        edit.setText(var.get())
+        var.changed.connect(edit.setText)
+        row1_layout.addWidget(edit, 1)
 
-        if _HAS_DND and self._dnd_initialized:
-            # 使用 tkinterdnd2 注册拖入
-            drop = tk.Label(
-                outer, height=3, cursor="hand2",
-                text=hint_text,
-                justify=tk.CENTER, anchor="center",
-                font=("Microsoft YaHei UI", 10)
-            )
-            drop.pack(side=tk.TOP, fill=tk.X)
-            # 注册拖放
-            drop.drop_target_register(DND_FILES)
-            drop.dnd_bind('<<Drop>>', lambda e, s=side: self._on_tkdnd_drop(s, e))
-        else:
-            # 无拖入支持：显示静态提示
-            extra = ""
-            if not _HAS_DND:
-                extra = "（安装 tkinterdnd2 后可启用拖入：pip install tkinterdnd2）"
-            drop = tk.Label(
-                outer, height=2,
-                text=hint_text + ("\n" + extra if extra else ""),
-                justify=tk.CENTER, anchor="center",
-                font=("Microsoft YaHei UI", 9)
-            )
-            drop.pack(side=tk.TOP, fill=tk.X)
+        browse = QPushButton("浏览", row1)
+        browse.setFixedWidth(70)
+        browse.clicked.connect(lambda _checked=False, s=side: self._browse(s))
+        row1_layout.addWidget(browse)
+        zone_layout.addWidget(row1)
 
-        self._zones[side] = {"frame": outer, "label": drop}
+        # 拖入提示区
+        hint = QLabel(self._zone_hint(), outer)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setAcceptDrops(False)
+        hint.setObjectName("hintLabel")
+        zone_layout.addWidget(hint, 1)
+
+        self._zones[side] = {"frame": outer, "label": hint, "edit": edit}
+
+    def _on_mode_radio(self, checked, value):
+        if checked:
+            self.mode.set(value)
+            self._on_mode_change()
 
     def _on_mode_change(self):
         """比对模式切换：同步更新上传区标题/拖入提示、递归复选框与已选路径。"""
         is_file = self.mode.get() == "file"
+        self.recursive_btn.setEnabled(not is_file)
         for side in ("a", "b"):
             zone = self._zones.get(side)
             if zone:
-                zone["frame"].config(text=self._zone_title(side))
-                zone["label"].config(text=self._zone_hint())
+                zone["frame"].setTitle(self._zone_title(side))
+                zone["label"].setText(self._zone_hint())
             var = self.folder_a if side == "a" else self.folder_b
             p = var.get()
             if p and ((is_file and not os.path.isfile(p)) or
                       (not is_file and not os.path.isdir(p))):
                 var.set("")
-        # 递归子目录仅在文件夹比对模式有意义
-        self.recursive_btn.config(state=tk.NORMAL if not is_file else tk.DISABLED)
 
-    def _on_tkdnd_drop(self, side, event):
-        """tkinterdnd2 拖入回调。event.data 为空格分隔的路径（带花括号转义）。"""
-        raw = event.data
-        if not raw:
+    # ---------- Qt 原生拖放 ----------
+    @staticmethod
+    def _event_pos(event):
+        """兼容新版 position() 与旧式 pos()。"""
+        if hasattr(event, "position"):
+            return event.position().toPoint()
+        return event.pos()
+
+    def dragEnterEvent(self, event):
+        mime = event.mimeData()
+        urls = mime.urls() if mime is not None else []
+        if any(url.isLocalFile() for url in urls):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        mime = event.mimeData()
+        urls = mime.urls() if mime is not None else []
+        if not urls:
             return
-        # 用 tk 内置 splitlist 处理花括号/空格转义
-        paths = list(self.gui.root.tk.splitlist(raw))
-        if not paths:
+        url = urls[0]
+        if not url.isLocalFile():
             return
-        p = paths[0]
+        path = url.toLocalFile()
+        if not path:
+            return
+        self._handle_drop(self._drop_side(self._event_pos(event)), path)
+        event.acceptProposedAction()
+
+    def _drop_side(self, pos):
+        """根据拖放坐标定位上传区；不在任何上传区时优先选尚空的一侧。"""
+        for side in ("a", "b"):
+            frame = self._zones.get(side, {}).get("frame")
+            if frame is not None and frame.rect().contains(frame.mapFrom(self, pos)):
+                return side
+        for side in ("a", "b"):
+            var = self.folder_a if side == "a" else self.folder_b
+            if not var.get().strip():
+                return side
+        return "a"
+
+    def _handle_drop(self, side, path):
         name = "基准" if side == "a" else "对照"
         if self.mode.get() == "file":
-            if os.path.isfile(p):
-                self._set_folder(side, p)
-                self.gui._log(f"[结果比对] 拖入{name}文件: {p}")
+            if os.path.isfile(path):
+                self._set_folder(side, path)
+                self.gui._log(f"[结果比对] 拖入{name}文件: {path}")
             else:
-                messagebox.showinfo("提示", "文件比对模式请拖入单个文件")
+                show_info(self, "提示", "文件比对模式请拖入单个文件")
             return
-        if os.path.isfile(p):
-            p = os.path.dirname(p)
-        if os.path.isdir(p):
-            self._set_folder(side, p)
-            self.gui._log(f"[结果比对] 拖入{name}文件夹: {p}")
+        if os.path.isfile(path):
+            path = os.path.dirname(path)
+        if os.path.isdir(path):
+            self._set_folder(side, path)
+            self.gui._log(f"[结果比对] 拖入{name}文件夹: {path}")
 
     def _browse(self, side):
         """点击「浏览」按钮，按当前比对模式选择文件或文件夹。"""
@@ -303,9 +352,12 @@ class ComparePanel:
         if not initial:
             initial = os.path.expanduser("~")
         if self.mode.get() == "file":
-            path = filedialog.askopenfilename(title="选择文件", initialdir=initial)
+            path = get_open_file(
+                self, title="选择文件", directory=initial,
+                file_filter="所有文件 (*.*)")
         else:
-            path = filedialog.askdirectory(title="选择文件夹", initialdir=initial)
+            path = get_existing_directory(
+                self, title="选择文件夹", initialdir=initial)
         if path:
             self._set_folder(side, path)
 
@@ -318,20 +370,20 @@ class ComparePanel:
     # ====================== 开始比对 ======================
     def _on_compare(self):
         if self._running:
-            messagebox.showwarning("提示", "正在比对，请稍候")
+            show_warning(self, "提示", "正在比对，请稍候")
             return
         fa, fb = self.folder_a.get().strip(), self.folder_b.get().strip()
         is_file = self.mode.get() == "file"
         if not fa or (not os.path.isfile(fa) if is_file else not os.path.isdir(fa)):
-            messagebox.showwarning("提示", f"请先选择/拖入基准{'文件' if is_file else '文件夹'} (A)")
+            show_warning(self, "提示", f"请先选择/拖入基准{'文件' if is_file else '文件夹'} (A)")
             return
         if not fb or (not os.path.isfile(fb) if is_file else not os.path.isdir(fb)):
-            messagebox.showwarning("提示", f"请先选择/拖入对照{'文件' if is_file else '文件夹'} (B)")
+            show_warning(self, "提示", f"请先选择/拖入对照{'文件' if is_file else '文件夹'} (B)")
             return
 
-        self.compare_btn.config(state=tk.DISABLED)
-        self.export_btn.config(state=tk.DISABLED)
-        self.tree.delete(*self.tree.get_children())
+        self.compare_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.tree.setRowCount(0)
         self._set_summary("比对中...")
         kind = "文件" if is_file else "文件夹"
         self.gui._log(f"[结果比对] 开始比对（{kind}模式）\n  基准: {fa}\n  对照: {fb}")
@@ -342,8 +394,7 @@ class ComparePanel:
 
     def _worker(self, pa, pb, is_file, recursive, ignore_order):
         def progress(done, total, name):
-            self.gui.root.after(0, lambda: self.status_label.config(
-                text=f"比对中 {done}/{total}：{name}"))
+            ui_call(self.status_label.setText, f"比对中 {done}/{total}：{name}")
         try:
             if is_file:
                 data = cmp.compare_single_files(
@@ -355,22 +406,22 @@ class ComparePanel:
                     progress_cb=progress
                 )
         except Exception as e:
-            self.gui.root.after(0, self._on_error, e)
+            ui_call(self._on_error, e)
             return
-        self.gui.root.after(0, self._on_done, data)
+        ui_call(self._on_done, data)
 
     def _on_error(self, exc):
         self._running = False
-        self.compare_btn.config(state=tk.NORMAL)
-        self.status_label.config(text="比对出错")
-        messagebox.showerror("比对出错", str(exc))
+        self.compare_btn.setEnabled(True)
+        self.status_label.setText("比对出错")
+        show_error(self, "比对出错", str(exc))
         self.gui.logger.error(f"[结果比对] 出错: {exc}")
 
     def _on_done(self, data):
         self.data = data
         self._running = False
-        self.compare_btn.config(state=tk.NORMAL)
-        self.export_btn.config(state=tk.NORMAL)
+        self.compare_btn.setEnabled(True)
+        self.export_btn.setEnabled(True)
         self._populate(data)
         stat = cmp.summarize(data)
         self.gui._log(
@@ -380,7 +431,7 @@ class ComparePanel:
 
     # ====================== 结果呈现 ======================
     def _populate(self, data):
-        self.tree.delete(*self.tree.get_children())
+        self.tree.setRowCount(0)
         for f in data["files"]:
             if not f["in_a"]:
                 status, tag = "only_b", "c_only"
@@ -412,11 +463,18 @@ class ComparePanel:
 
             ext = os.path.splitext(f["name"])[1].lower()
             typ = "Excel" if ext in cmp.EXCEL_EXTS else (ext[1:].upper() if ext else "文件")
-            self.tree.insert(
-                "", tk.END, iid=f["name"],
-                values=(f["name"], typ, atxt, btxt, result_text, summary),
-                tags=(tag,),
-            )
+            row = self.tree.rowCount()
+            self.tree.insertRow(row)
+            color = self._TAG_COLORS.get(tag)
+            values = (f["name"], typ, atxt, btxt, result_text, summary)
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setTextAlignment(self._cell_aligns[col] | Qt.AlignmentFlag.AlignVCenter)
+                if color:
+                    item.setForeground(QBrush(QColor(color)))
+                if col == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, status)
+                self.tree.setItem(row, col, item)
 
         # 总结
         stat = cmp.summarize(data)
@@ -429,7 +487,7 @@ class ComparePanel:
             f"错误: {stat['error']}",
         ]
         self._set_summary("\n".join(lines))
-        self.status_label.config(text="比对完成")
+        self.status_label.setText("比对完成")
 
     def _file_summary(self, name, r, ignore_order):
         if r.get("type") != "excel":
@@ -450,17 +508,17 @@ class ComparePanel:
         return s
 
     def _set_summary(self, text):
-        self.summary_text.config(state=tk.NORMAL)
-        self.summary_text.delete(1.0, tk.END)
-        self.summary_text.insert(1.0, text)
-        self.summary_text.config(state=tk.DISABLED)
+        self.summary_text.setPlainText(text)
 
     # ====================== 单文件明细 ======================
-    def _on_row_double(self, event):
-        sel = self.tree.selection()
-        if not sel or self.data is None:
+    def _on_row_double(self, item=None):
+        row = item.row() if item is not None else self.tree.currentRow()
+        if row < 0 or self.data is None:
             return
-        name = sel[0]
+        cell = self.tree.item(row, 0)
+        if cell is None:
+            return
+        name = cell.text()
         f = next((x for x in self.data["files"] if x["name"] == name), None)
         if not f or not (f["in_a"] and f["in_b"]):
             return
@@ -470,14 +528,24 @@ class ComparePanel:
         self._show_detail(name, r)
 
     def _show_detail(self, name, r):
-        win = tk.Toplevel(self.parent)
-        win.title(f"比对明细 - {name}")
-        win.geometry("760x520")
-        txt = tk.Text(win, wrap=tk.WORD, font=("Consolas", 9))
-        txt.pack(fill=tk.BOTH, expand=True)
-        txt.insert(1.0, self._detail_text(name, r))
-        txt.config(state=tk.DISABLED)
-        ttk.Button(win, text="关闭", command=win.destroy).pack(pady=4)
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"比对明细 - {name}")
+        dialog.resize(760, 520)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(6, 6, 6, 6)
+
+        text = QPlainTextEdit(dialog)
+        text.setReadOnly(True)
+        font = QFont("Consolas", 9)
+        font.setStyleHint(QFont.StyleHint.Monospace)
+        text.setFont(font)
+        text.setPlainText(self._detail_text(name, r))
+        layout.addWidget(text)
+
+        close_btn = QPushButton("关闭", dialog)
+        close_btn.clicked.connect(dialog.accept)
+        layout.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignCenter)
+        dialog.exec()
 
     def _detail_text(self, name, r):
         L = [f"文件: {name}", ""]
@@ -522,28 +590,27 @@ class ComparePanel:
     # ====================== 导出报告 ======================
     def _on_export(self):
         if self.data is None:
-            messagebox.showinfo("提示", "请先完成一次比对")
+            show_info(self, "提示", "请先完成一次比对")
             return
         default = os.path.join(
             os.path.expanduser("~"), "Desktop",
             f"比对报告_{self.data['generated_at'].replace(':', '').replace(' ', '_')}.txt"
         )
-        path = filedialog.asksaveasfilename(
-            title="导出比对报告",
-            initialfile=os.path.basename(default),
-            initialdir=os.path.dirname(default),
+        path = get_save_file(
+            self, title="导出比对报告",
+            directory=os.path.dirname(default), defaultname=os.path.basename(default),
             defaultextension=".txt",
-            filetypes=[("文本文件", "*.txt"), ("All files", "*.*")]
+            filetypes=[("文本文件", ["*.txt"]), ("All files", ["*.*"])],
         )
         if not path:
             return
         try:
             cmp.export_report(self.data, path)
             self.gui._log(f"[结果比对] 报告已导出: {path}")
-            messagebox.showinfo("成功", f"报告已导出:\n{path}")
+            show_info(self, "成功", f"报告已导出:\n{path}")
             try:
                 open_path(path)
             except Exception:
                 pass
         except Exception as e:
-            messagebox.showerror("导出失败", str(e))
+            show_error(self, "导出失败", str(e))

@@ -1,20 +1,47 @@
 # -*- coding: utf-8 -*-
-"""GUI自动化主窗口：界面构建、参数配置、日志展示与执行编排"""
+"""GUI自动化主窗口：界面构建、参数配置、日志展示与执行编排（PySide6 版）。"""
 
 import os
-import sys
 import time
 import shutil
 import logging
 from datetime import datetime
-import tkinter as tk
-from tkinter import ttk, messagebox, filedialog, simpledialog
 
 try:
     import openpyxl
     HAS_OPENPYXL = True
 except ImportError:
     HAS_OPENPYXL = False
+
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QPoint, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QFont, QIcon
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFrame,
+    QGroupBox,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QPushButton,
+    QRadioButton,
+    QSpinBox,
+    QSizePolicy,
+    QSplitter,
+    QStatusBar,
+    QTabWidget,
+    QTableView,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
 
 from config import (
     get_scripts_config,
@@ -47,7 +74,24 @@ from config import (
 from engine.runner import ScriptRunner
 from engine.task import Task
 from engine.scheduler import TaskScheduler
-from gui.widgets import ColoredLogText, ChineseDialog, ask_string
+from gui.qt_compat import (
+    BooleanVar,
+    ChineseDialog,
+    IntVar,
+    StringVar,
+    ask_string,
+    ask_yes_no,
+    get_existing_directory,
+    get_open_file,
+    get_save_file,
+    show_error,
+    show_info,
+    show_warning,
+    ui_call,
+)
+from gui.pyside_log import LogPanel
+from gui.icons import category_icon, icon, module_icon, tab_icon
+from gui.theme import PALETTE
 from gui.task_center import TaskCenter
 from gui.scheduler_view import SchedulerPanel
 from gui.history import (
@@ -107,124 +151,159 @@ def normalize_right_tabs(saved, defs=RIGHT_PANEL_DEFS):
     return order
 
 
+def _clear_layout(layout):
+    """清空布局中的所有控件（含嵌套布局），用于参数面板重建。"""
+    if layout is None:
+        return
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            # 先隐藏再脱离父级：可见控件 setParent(None) 会短暂变成顶层窗口，
+            # 在 deleteLater 生效前闪出一个无标题小窗口。
+            widget.hide()
+            widget.setParent(None)
+            widget.deleteLater()
+            continue
+        child = item.layout()
+        if child is not None:
+            _clear_layout(child)
+            child.deleteLater()
+
+
+class ExcelPreviewModel(QAbstractTableModel):
+    """Excel 前 50 行预览模型；只读，数据由 _preview_excel 灌入。"""
+
+    def __init__(self, headers=None, rows=None):
+        super().__init__()
+        self._headers = list(headers or [])
+        self._rows = [list(row) for row in (rows or [])]
+
+    def set_data(self, headers, rows):
+        self.beginResetModel()
+        self._headers = list(headers or [])
+        self._rows = [list(row) for row in (rows or [])]
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self._headers)
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
+            if 0 <= index.row() < len(self._rows):
+                col = index.column()
+                if 0 <= col < len(self._rows[index.row()]):
+                    return self._rows[index.row()][col]
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            return Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        return None
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if role != Qt.ItemDataRole.DisplayRole:
+            return None
+        if orientation == Qt.Orientation.Horizontal:
+            if 0 <= section < len(self._headers):
+                return self._headers[section]
+        elif 0 <= section < len(self._rows):
+            return str(section + 1)
+        return None
+
+
 class RightTabsDialog(ChineseDialog):
     """右侧面板标签页设置对话框：真实复选框勾选显示/隐藏 + 独立排序列表。
 
-    - 左侧「显示 / 隐藏」：每个标签页一行真实复选框（Checkbutton），
+    - 左侧「显示 / 隐藏」：每个标签页一行真实复选框，
       勾选 = 显示、取消勾选 = 隐藏，单击复选框或文字即可切换；
     - 右侧「显示顺序」：仅列示已勾选的标签页，支持多选 + 上移/下移整体调整；
     - 确认后结果保存在 self.vis_order（有序可见 key 列表），
-      取消时 self.result 为 None（Dialog 默认行为）。
+      取消时 self.result 为 None。
     """
 
     def __init__(self, parent, vis_order, title="右侧标签页设置"):
         self.vis_order = list(vis_order)
         self._hidden = [k for k, _n, _v in RIGHT_PANEL_DEFS if k not in self.vis_order]
         self._name_map = {key: name for key, name, _v in RIGHT_PANEL_DEFS}
+        self.result = None
         super().__init__(parent, title=title)
+        self.resize(680, 470)
+        self._build_body()
 
-    def _center_on_parent(self):
-        try:
-            self.update_idletasks()
-            px = self.parent.winfo_rootx()
-            py = self.parent.winfo_rooty()
-            pw = self.parent.winfo_width()
-            ph = self.parent.winfo_height()
-            sw = self.winfo_width()
-            sh = self.winfo_height()
-            self.geometry(f"+{px + (pw - sw) // 2}+{py + (ph - sh) // 2}")
-        except Exception:
-            pass
+    def _build_body(self):
+        body = QWidget(self)
+        grid = QHBoxLayout(body)
+        grid.setContentsMargins(12, 8, 12, 4)
+        grid.setSpacing(10)
 
-    def body(self, master):
-        self.geometry("680x470")
-        self._center_on_parent()
-        master.grid_columnconfigure(0, weight=3)
-        master.grid_columnconfigure(1, weight=2)
-        master.grid_rowconfigure(0, weight=1)
+        # ===== 左侧：显示 / 隐藏（真实复选框） =====
+        left = QGroupBox("显示 / 隐藏标签页", body)
+        left_layout = QVBoxLayout(left)
+        left_layout.addWidget(QLabel("勾选 = 显示，取消勾选 = 隐藏（单击复选框或文字即切换）", left))
 
-        # ===== 左侧：显示 / 隐藏（真实复选框，原生渲染清晰） =====
-        left = ttk.LabelFrame(master, text="显示 / 隐藏标签页", padding="8")
-        left.grid(row=0, column=0, sticky=tk.NSEW, padx=(12, 6), pady=(8, 3))
-        left.grid_columnconfigure(0, weight=1)
-
-        ttk.Label(
-            left,
-            text="勾选 = 显示，取消勾选 = 隐藏（单击复选框或文字即切换）",
-            foreground="#666",
-        ).grid(row=0, column=0, sticky=tk.W, pady=(0, 6))
-
-        # 每个标签页一行真实 Checkbutton，勾选状态直接驱动 vis_order/_hidden
         self.cb_vars = {
-            key: tk.BooleanVar(value=key in self.vis_order)
+            key: BooleanVar(value=key in self.vis_order)
             for key, _n, _v in RIGHT_PANEL_DEFS
         }
-        for i, (key, name, _v) in enumerate(RIGHT_PANEL_DEFS):
-            ttk.Checkbutton(
-                left,
-                text=name,
-                variable=self.cb_vars[key],
-                command=lambda k=key: self._on_check_toggle(k),
-            ).grid(row=1 + i, column=0, sticky=tk.W, padx=(2, 0), pady=2)
+        self.checkboxes = {}
+        for key, name, _v in RIGHT_PANEL_DEFS:
+            check = QCheckBox(name, left)
+            check.setChecked(key in self.vis_order)
+            check.toggled.connect(lambda _checked, k=key: self._on_check_toggle(k))
+            self.checkboxes[key] = check
+            left_layout.addWidget(check)
 
-        all_row = ttk.Frame(left)
-        all_row.grid(row=1 + len(RIGHT_PANEL_DEFS), column=0, sticky=tk.E, pady=(10, 0))
-        ttk.Button(all_row, text="全部显示", width=8, command=self._show_all).pack(side=tk.LEFT)
-        ttk.Button(
-            all_row, text="全部隐藏", width=8, command=self._hide_all
-        ).pack(side=tk.LEFT, padx=(6, 0))
+        all_row = QWidget(left)
+        all_row_layout = QHBoxLayout(all_row)
+        all_row_layout.setContentsMargins(0, 8, 0, 0)
+        all_row_layout.addStretch(1)
+        btn_all = QPushButton("全部显示", all_row)
+        btn_hide = QPushButton("全部隐藏", all_row)
+        btn_all.clicked.connect(self._show_all)
+        btn_hide.clicked.connect(self._hide_all)
+        all_row_layout.addWidget(btn_all)
+        all_row_layout.addWidget(btn_hide)
+        left_layout.addWidget(all_row)
+        left_layout.addStretch(1)
+        grid.addWidget(left, 3)
 
         # ===== 右侧：显示顺序（只含已勾选标签页，可多选后整体移动） =====
-        right = ttk.LabelFrame(master, text="显示顺序", padding="8")
-        right.grid(row=0, column=1, sticky=tk.NSEW, padx=(6, 12), pady=(8, 3))
-        right.grid_columnconfigure(0, weight=1)
-        right.grid_rowconfigure(1, weight=1)
+        right = QGroupBox("显示顺序", body)
+        right_layout = QVBoxLayout(right)
+        right_layout.addWidget(QLabel("仅列示已勾选的标签页，可多选后整体上移 / 下移", right))
+        self.order_listbox = QListWidget(right)
+        self.order_listbox.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        right_layout.addWidget(self.order_listbox, 1)
 
-        ttk.Label(
-            right,
-            text="仅列示已勾选的标签页，可多选后整体上移 / 下移",
-            foreground="#666",
-        ).grid(row=0, column=0, columnspan=2, sticky=tk.W, pady=(0, 6))
-
-        self.order_listbox = tk.Listbox(
-            right, selectmode=tk.EXTENDED, exportselection=False, height=8
-        )
-        scroll = ttk.Scrollbar(right, orient=tk.VERTICAL, command=self.order_listbox.yview)
-        self.order_listbox.configure(yscrollcommand=scroll.set)
-        self.order_listbox.grid(row=1, column=0, sticky=tk.NSEW)
-        scroll.grid(row=1, column=1, sticky=tk.NS)
-
-        btn_row = ttk.Frame(right)
-        btn_row.grid(row=2, column=0, columnspan=2, sticky=tk.EW, pady=(10, 0))
-        ttk.Button(
-            btn_row, text="上移", width=6, command=lambda: self._move(-1)
-        ).pack(side=tk.LEFT)
-        ttk.Button(
-            btn_row, text="下移", width=6, command=lambda: self._move(1)
-        ).pack(side=tk.LEFT, padx=(6, 0))
+        btn_row = QWidget(right)
+        btn_row_layout = QHBoxLayout(btn_row)
+        btn_row_layout.setContentsMargins(0, 8, 0, 0)
+        btn_up = QPushButton("上移", btn_row)
+        btn_down = QPushButton("下移", btn_row)
+        btn_up.clicked.connect(lambda: self._move(-1))
+        btn_down.clicked.connect(lambda: self._move(1))
+        btn_row_layout.addWidget(btn_up)
+        btn_row_layout.addWidget(btn_down)
+        btn_row_layout.addStretch(1)
+        right_layout.addWidget(btn_row)
+        grid.addWidget(right, 2)
 
         # ===== 底部：恢复默认 + 提示 =====
-        bottom = ttk.Frame(master)
-        bottom.grid(row=1, column=0, columnspan=2, sticky=tk.EW, padx=12, pady=(2, 0))
-        ttk.Button(bottom, text="恢复默认", command=self._reset_default).pack(side=tk.LEFT)
-        ttk.Label(
-            bottom,
-            text="提示：右侧顺序列表随左侧勾选状态实时刷新",
-            foreground="#666",
-        ).pack(side=tk.LEFT, padx=(10, 0))
+        bottom = QWidget(self)
+        bottom_layout = QHBoxLayout(bottom)
+        bottom_layout.setContentsMargins(0, 4, 0, 0)
+        btn_default = QPushButton("恢复默认", bottom)
+        btn_default.clicked.connect(self._reset_default)
+        bottom_layout.addWidget(btn_default)
+        bottom_layout.addWidget(QLabel("提示：右侧顺序列表随左侧勾选状态实时刷新", bottom))
+        bottom_layout.addStretch(1)
 
+        self.add_widget(body)
+        self.add_widget(bottom)
         self._sync_order_list()
-        # 等按钮区构建完成后按内容实际高度压缩窗口，避免确定/取消下方出现空白
-        self.after_idle(self._fit_height)
-        return self.order_listbox
-
-    def _fit_height(self):
-        """按内容实际需求高度调整窗口，去除按钮下方多余空白。"""
-        self.update_idletasks()
-        req_h = self.winfo_reqheight()
-        if 0 < req_h < 700:
-            self.geometry(f"{self.winfo_width()}x{max(req_h + 6, 360)}")
-        self._center_on_parent()
 
     # ====================== 显示 / 隐藏状态同步 ======================
     def _on_check_toggle(self, key):
@@ -233,30 +312,45 @@ class RightTabsDialog(ChineseDialog):
             self.vis_order.remove(key)
             self._hidden.append(key)
         else:
-            self._hidden.remove(key)
+            if key in self._hidden:
+                self._hidden.remove(key)
             self.vis_order.append(key)  # 新勾选项追加到显示区末尾
+        self.cb_vars[key].set(key in self.vis_order)
         self._sync_order_list()
 
     def _sync_check_states(self):
         """按当前 vis_order/_hidden 刷新左侧复选框勾选状态。"""
         for key, var in self.cb_vars.items():
+            check = self.checkboxes.get(key)
+            if check is None:
+                continue
+            check.blockSignals(True)
+            check.setChecked(key in self.vis_order)
+            check.blockSignals(False)
             var.set(key in self.vis_order)
 
     def _sync_order_list(self):
-        """重建右侧排序列表（只含当前显示的标签页）。"""
-        self.order_listbox.delete(0, tk.END)
+        """重建右侧排序列表（只含当前显示的标签页），尽量保留选中项。"""
+        selected = self._selected_indices()
+        self.order_listbox.clear()
         for key in self.vis_order:
-            self.order_listbox.insert(tk.END, self._name_map[key])
+            self.order_listbox.addItem(self._name_map[key])
+        for row in selected:
+            if 0 <= row < self.order_listbox.count():
+                self.order_listbox.item(row).setSelected(True)
+
+    def _selected_indices(self):
+        return sorted({idx.row() for idx in self.order_listbox.selectedIndexes()})
 
     # ====================== 排序操作（仅对显示的标签页生效） ======================
     def _move(self, delta):
         """把选中的显示项作为整体块上移/下移一位。"""
-        sel = list(self.order_listbox.curselection())
+        sel = self._selected_indices()
         if not sel:
             return
         order = self.vis_order
         n = len(order)
-        sel = [i for i in sel if 0 <= i < n]  # 防御越界索引
+        sel = [i for i in sel if 0 <= i < n]
         if not sel:
             return
         sel_set = set(sel)
@@ -275,7 +369,6 @@ class RightTabsDialog(ChineseDialog):
             if j >= n:
                 return  # 已在底部
 
-        # 删除选中块后重插：上移插到 j 元素之前，下移插到 j 元素之后
         remaining = [order[i] for i in range(n) if i not in sel_set]
         if delta < 0:
             insert_pos = remaining.index(order[j])
@@ -284,7 +377,8 @@ class RightTabsDialog(ChineseDialog):
         self.vis_order = remaining[:insert_pos] + sel_keys + remaining[insert_pos:]
         self._sync_order_list()
         for key in sel_keys:
-            self.order_listbox.selection_set(self.vis_order.index(key))
+            row = self.vis_order.index(key)
+            self.order_listbox.item(row).setSelected(True)
 
     def _show_all(self):
         """把全部隐藏项追加到显示区末尾。"""
@@ -308,18 +402,23 @@ class RightTabsDialog(ChineseDialog):
 
     def validate(self):
         if not self.vis_order:
-            messagebox.showwarning("右侧标签页设置", "至少需要显示一个标签页", parent=self)
+            show_warning(self, "右侧标签页设置", "至少需要显示一个标签页")
             return False
         return True
 
+    def accept(self):
+        """确认前校验：至少保留一个标签页；result is True 表示确认应用。"""
+        if not self.validate():
+            return
+        self.result = True
+        super().accept()
+
     def apply(self):
-        # 标准 simpledialog.Dialog 的 ok() 不设置 self.result，
-        # 这里置 True 以区分「确认应用」与「取消」（取消不调用 apply）。
         self.result = True
 
 
-class AutomationGUI:
-    """GUI自动化主界面"""
+class AutomationGUI(QMainWindow):
+    """GUI自动化主界面（PySide6）"""
 
     # 组合申报：全自动脚本只配置委托数量，查询类脚本配置导出参数
     COMBO_AUTO_SCRIPTS = ("1.组合申报_全自动", "2.拆分申报_全自动")
@@ -328,17 +427,16 @@ class AutomationGUI:
     # 由运行期按持仓派生）的脚本：组合申报填表申报。
     SUPER_STRATEGY_COMBO_SCRIPTS = ("组合申报",)
 
-    def __init__(self, root):
-        self.root = root
-        self.root.geometry("1100x900")
-        self.root.minsize(850, 650)
-        # 窗口图标：项目根 app.ico（Pillow 多尺寸 16/32/48/64/128/256）。
-        # dev 模式 BASE_DIR=项目根；frozen 时 `_internal/app.ico`，需在打包 spec 里
-        # 加 `--add-data "app.ico;."`。缺失/异常时静默回退，避免开发期缺图就崩。
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.resize(1440, 900)
+        self.setMinimumSize(1200, 760)
+        # 窗口图标：项目根 app.ico（dev 模式 BASE_DIR=项目根；frozen 时
+        # `_internal/app.ico），缺失/异常时静默回退，避免开发期缺图就崩。
         try:
             ico_path = os.path.join(PROJECT_ROOT, "app.ico")
             if os.path.isfile(ico_path):
-                self.root.iconbitmap(default=ico_path)
+                self.setWindowIcon(QIcon(ico_path))
         except Exception:
             pass
 
@@ -352,13 +450,16 @@ class AutomationGUI:
         self._task_mode = False
         self.task_center = None
 
-        # 脚本列表 -> 任务队列 的拖拽状态
+        # 脚本树 -> 任务队列 的拖拽状态
         self._drag_script = None
         self._drag_category = None   # 拖拽分类根节点时记录分类名
         self._drag_module = None     # 拖拽一级模块节点时记录模块名
         self._drag_active = False
         self._drag_occurred = False  # 本次按下是否实际发生了拖拽（用于决定是否跳过展开/折叠）
         self._drag_start_y = 0
+        self._drag_iid = None
+        self._press_open_state = None
+        self._suppress_next_release = False
 
         # 状态栏状态
         self._status_running = False
@@ -374,22 +475,22 @@ class AutomationGUI:
         self.client_id = self.user_config.get("client") or get_default_client_id()
         if not get_client(self.client_id):
             self.client_id = get_default_client_id()
-        self.client_var = tk.StringVar(value=get_client_name(self.client_id))
+        self.client_var = StringVar(value=get_client_name(self.client_id))
 
         # 参数变量（使用配置中的默认值）
-        self.export_format = tk.StringVar(value=self.user_config.get("export_format", "txt"))
-        self.auto_open = tk.BooleanVar(value=self.user_config.get("auto_open", False))
-        self.log_level = tk.StringVar(value=self.user_config.get("log_level", "详细"))
-        self.txt_path = tk.StringVar(value="")
-        self.xls_path = tk.StringVar(value="")
-        self.order_qty = tk.IntVar(value=1)
+        self.export_format = StringVar(value=self.user_config.get("export_format", "txt"))
+        self.auto_open = BooleanVar(value=self.user_config.get("auto_open", False))
+        self.log_level = StringVar(value=self.user_config.get("log_level", "详细"))
+        self.txt_path = StringVar(value="")
+        self.xls_path = StringVar(value="")
+        self.order_qty = IntVar(value=1)
         try:
             _countdown_default = int(self.user_config.get("countdown_sec", 3))
         except (TypeError, ValueError):
             _countdown_default = 3
-        self.countdown_sec = tk.IntVar(value=_countdown_default)
-        self.xlsx_file = tk.StringVar(value="")
-        self.super_add_underlying = tk.BooleanVar(
+        self.countdown_sec = IntVar(value=_countdown_default)
+        self.xlsx_file = StringVar(value="")
+        self.super_add_underlying = BooleanVar(
             value=self.user_config.get("super_add_underlying", False)
         )
         configured_underlying = self.user_config.get(
@@ -397,35 +498,31 @@ class AutomationGUI:
         )
         if configured_underlying not in SUPER_STRATEGY_UNDERLYINGS:
             configured_underlying = DEFAULT_SUPER_STRATEGY_UNDERLYING
-        self.super_strategy_underlying = tk.StringVar(value=configured_underlying)
+        self.super_strategy_underlying = StringVar(value=configured_underlying)
 
         # 超级策略 -> 组合申报 填表参数：市场 / 策略（均可多选打勾）/ 组合数量。
-        # 合约一/合约二 不在此选择，由运行期按持仓派生。
-        # 市场/策略用复选框（BooleanVar 字典），运行时按“市场 × 策略”逐个组合。
         self.super_combo_market_vars = {
-            m: tk.BooleanVar(value=(m == SUPER_STRATEGY_COMBO_MARKETS[0]))
+            m: BooleanVar(value=(m == SUPER_STRATEGY_COMBO_MARKETS[0]))
             for m in SUPER_STRATEGY_COMBO_MARKETS
         }
         self.super_combo_strategy_vars = {
-            s: tk.BooleanVar(value=(s == SUPER_STRATEGY_COMBO_STRATEGIES[0]))
+            s: BooleanVar(value=(s == SUPER_STRATEGY_COMBO_STRATEGIES[0]))
             for s in SUPER_STRATEGY_COMBO_STRATEGIES
         }
-        self.super_combo_qty = tk.IntVar(value=1)
+        self.super_combo_qty = IntVar(value=1)
 
         # 期权下单_一键导出 参数
-        self.export_target_position = tk.BooleanVar(value=True)  # 持仓
-        self.export_target_order = tk.BooleanVar(value=True)     # 委托
-        self.export_output_dir = tk.StringVar(value=get_output_dir(self.user_config, "下单"))
+        self.export_target_position = BooleanVar(value=True)
+        self.export_target_order = BooleanVar(value=True)
+        self.export_output_dir = StringVar(value=get_output_dir(self.user_config, "下单"))
 
         # 交易系统设置 参数（输出路径可自定义）
-        self.settings_output_dir = tk.StringVar(value=get_output_dir(self.user_config, "交易系统设置"))
+        self.settings_output_dir = StringVar(value=get_output_dir(self.user_config, "交易系统设置"))
 
         # 抓取自定义标准：勾选要抓取的面板（默认全选）
-        self.capture_panels = {name: tk.BooleanVar(value=True) for name in CAPTURE_STANDARD_PANELS}
+        self.capture_panels = {name: BooleanVar(value=True) for name in CAPTURE_STANDARD_PANELS}
 
         # 日志与数据目录：统一放在每用户的 %LOCALAPPDATA%\钱龙期权自动化工具
-        # （见 config.USER_DATA_DIR）。放在程序目录外，升级替换程序时才不会
-        # 连带丢掉任务历史、任务中心和定时计划。
         self.log_dir = LOG_DIR
         self.data_dir = DATA_DIR
         os.makedirs(self.log_dir, exist_ok=True)
@@ -443,6 +540,15 @@ class AutomationGUI:
         self._build_ui()
         self._update_title()
         self.logger.info("GUI自动化工具启动")
+
+    @property
+    def right_tabs(self):
+        """当前可见的右侧标签页 key 顺序（与内部 _right_tabs 同一状态）。"""
+        return self._right_tabs
+
+    @right_tabs.setter
+    def right_tabs(self, value):
+        self._right_tabs = value
 
     def _setup_runner(self):
         """创建脚本执行引擎，并注入回调"""
@@ -470,315 +576,407 @@ class AutomationGUI:
         file_handler.setFormatter(fmt)
         self.logger.addHandler(file_handler)
 
+    # ====================== 通用控件绑定助手 ======================
+    @staticmethod
+    def _bind_line_edit(edit, var):
+        """QLineEdit <-> StringVar 双向同步，控件销毁时断开变量回调。"""
+        edit.setText(var.get())
+
+        def _on_text(text):
+            var.set(text)
+
+        def _on_var(value):
+            if edit.text() != value:
+                edit.setText(value)
+
+        def _disconnect(*_args):
+            try:
+                var.changed.disconnect(_on_var)
+            except (RuntimeError, TypeError):
+                pass
+
+        edit.textChanged.connect(_on_text)
+        var.changed.connect(_on_var)
+        edit.destroyed.connect(_disconnect)
+        return edit
+
+    @staticmethod
+    def _bind_checkbox(check, var):
+        """QCheckBox <-> BooleanVar 双向同步。"""
+        check.setChecked(var.get())
+        check.toggled.connect(var.set)
+        return check
+
+    @staticmethod
+    def _bind_spinbox(spin, var):
+        """QSpinBox <-> IntVar 双向同步，控件销毁时断开变量回调。"""
+        spin.setValue(var.get())
+
+        def _on_var(value):
+            if spin.value() != value:
+                spin.setValue(value)
+
+        def _disconnect(*_args):
+            try:
+                var.changed.disconnect(_on_var)
+            except (RuntimeError, TypeError):
+                pass
+
+        spin.valueChanged.connect(var.set)
+        var.changed.connect(_on_var)
+        spin.destroyed.connect(_disconnect)
+        return spin
+
+    def _new_line_edit(self, parent, var, width=None):
+        edit = QLineEdit(parent)
+        if width:
+            edit.setMaximumWidth(width)
+        return self._bind_line_edit(edit, var)
+
+    def _event_pos(self, event):
+        try:
+            return event.position().toPoint()
+        except AttributeError:
+            return QPoint(event.pos().x(), event.pos().y())
+
+    def _event_global_pos(self, event):
+        try:
+            return event.globalPosition().toPoint()
+        except AttributeError:
+            return QPoint(event.globalX(), event.globalY())
+
+    # ====================== 主界面构建 ======================
     def _build_ui(self):
-        """构建界面"""
-        # 菜单栏
-        menubar = tk.Menu(self.root)
-        self.root.config(menu=menubar)
+        """构建界面：菜单栏 + 左右分栏 + 底部状态栏。"""
+        # ---------- 菜单栏 ----------
+        menubar = self.menuBar()
 
-        # 工具菜单
-        tool_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="工具", menu=tool_menu)
-        tool_menu.add_command(label="打开日志目录", command=self._open_log_dir)
-        tool_menu.add_command(label="打开数据目录", command=self._open_data_dir)
-        tool_menu.add_separator()
-        tool_menu.add_command(label="清空任务历史", command=self._clear_history)
-        tool_menu.add_separator()
-        tool_menu.add_command(label="退出", command=self.root.quit)
+        tool_menu = menubar.addMenu("工具")
+        act_log_dir = QAction("打开日志目录", self)
+        act_data_dir = QAction("打开数据目录", self)
+        act_clear_history = QAction("清空任务历史", self)
+        act_right_tabs_tool = QAction("右侧标签页设置", self)
+        act_quit = QAction("退出", self)
+        act_log_dir.triggered.connect(self._open_log_dir)
+        act_data_dir.triggered.connect(self._open_data_dir)
+        act_clear_history.triggered.connect(self._clear_history)
+        act_right_tabs_tool.triggered.connect(self._open_right_tabs_dialog)
+        act_quit.triggered.connect(self.close)
+        tool_menu.addAction(act_log_dir)
+        tool_menu.addAction(act_data_dir)
+        tool_menu.addSeparator()
+        tool_menu.addAction(act_clear_history)
+        tool_menu.addSeparator()
+        tool_menu.addAction(act_right_tabs_tool)
+        tool_menu.addSeparator()
+        tool_menu.addAction(act_quit)
 
-        # 设置菜单
-        settings_menu = tk.Menu(menubar, tearoff=0)
-        menubar.add_cascade(label="设置", menu=settings_menu)
-        settings_menu.add_radiobutton(
-            label="详细日志",
-            variable=self.log_level,
-            value="详细",
-            command=self._on_log_level_change
-        )
-        settings_menu.add_radiobutton(
-            label="简洁日志",
-            variable=self.log_level,
-            value="简洁",
-            command=self._on_log_level_change
-        )
-        settings_menu.add_separator()
-        settings_menu.add_command(label="右侧标签页设置", command=self._open_right_tabs_dialog)
-        settings_menu.add_separator()
-        settings_menu.add_command(label="操作倒计时（秒）…", command=self._set_countdown_sec)
+        settings_menu = menubar.addMenu("设置")
+        level_group = QActionGroup(self)
+        level_group.setExclusive(True)
+        act_detailed = QAction("详细日志", self)
+        act_simple = QAction("简洁日志", self)
+        for act, level in ((act_detailed, "详细"), (act_simple, "简洁")):
+            act.setCheckable(True)
+            act.setChecked(self.log_level.get() == level)
+            level_group.addAction(act)
+            act.triggered.connect(lambda _checked=False, v=level: self._set_log_level(v))
+        settings_menu.addAction(act_detailed)
+        settings_menu.addAction(act_simple)
+        self._level_actions = {"详细": act_detailed, "简洁": act_simple}
+        settings_menu.addSeparator()
+        act_right_tabs = QAction("右侧标签页设置", self)
+        act_right_tabs.triggered.connect(self._open_right_tabs_dialog)
+        settings_menu.addAction(act_right_tabs)
+        settings_menu.addSeparator()
+        act_countdown = QAction("操作倒计时（秒）…", self)
+        act_countdown.triggered.connect(self._set_countdown_sec)
+        settings_menu.addAction(act_countdown)
 
-        # 主框架：用 grid 布局，row=0 可伸缩收缩，保证底部状态栏始终有空间
-        self.root.grid_rowconfigure(0, weight=1)
-        self.root.grid_columnconfigure(0, weight=1)
-        main_frame = ttk.Frame(self.root, padding="10")
-        main_frame.grid(row=0, column=0, sticky="nsew")
+        # ---------- 中央区域 ----------
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 8, 12, 6)
+        root.setSpacing(6)
 
-        # 顶部栏：客户端选择（多客户端支持）
-        top_bar = ttk.Frame(main_frame)
-        top_bar.pack(side=tk.TOP, fill=tk.X, pady=(0, 6))
-        ttk.Label(top_bar, text="客户端:").pack(side=tk.LEFT, padx=(0, 4))
-        self.client_combo = ttk.Combobox(
-            top_bar, textvariable=self.client_var, state="readonly", width=18
-        )
-        self.client_combo["values"] = [get_client_name(cid) for cid in get_client_ids()]
-        self.client_combo.pack(side=tk.LEFT)
-        self.client_combo.bind("<<ComboboxSelected>>", self._on_client_change)
+        # 顶部：仅保留客户端选择，避免重复品牌标识
+        top_bar = QFrame(central)
+        top_bar.setObjectName("topBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(8, 6, 8, 6)
+        top_layout.setSpacing(10)
+        top_layout.addStretch(1)
+        top_layout.addWidget(QLabel("客户端", top_bar))
+        self.client_combo = QComboBox(top_bar)
+        self.client_combo.setObjectName("clientCombo")
+        self.client_combo.setMinimumWidth(180)
+        client_names = [get_client_name(cid) for cid in get_client_ids()]
+        self.client_combo.addItems(client_names)
+        self.client_combo.setCurrentText(self.client_var.get())
+        top_layout.addWidget(self.client_combo)
+        root.addWidget(top_bar)
 
-        # 标题
-        ttk.Label(
-            main_frame,
-            text="钱龙期权交易自动化",
-            font=("Microsoft YaHei UI", 16, "bold")
-        ).pack(pady=(0, 10))
+        # 三栏：功能导航 | 参数工作区 | 任务与日志
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        self.pane_ratio = 0.38
+        self._last_sash = None
 
-        # 左右分栏（PanedWindow 保证日志区域始终可见）
-        self.paned = ttk.PanedWindow(main_frame, orient=tk.HORIZONTAL)
-        self.paned.pack(fill=tk.BOTH, expand=True)
-
-        # 左侧面板：脚本列表 + 参数配置
-        left_frame = ttk.Frame(self.paned)
-        self.paned.add(left_frame, weight=1)
-
-        # 操作按钮 - 固定在底部
-        self.btn_frame = ttk.Frame(left_frame)
-        self.btn_frame.pack(side=tk.BOTTOM, fill=tk.X, pady=(5, 0))
-
-        self.execute_btn = ttk.Button(self.btn_frame, text="执行", command=self._execute_script, width=12)
-        self.execute_btn.pack(side=tk.LEFT, padx=5)
-
-        self.stop_btn = ttk.Button(self.btn_frame, text="停止", command=self._stop_script, state=tk.DISABLED, width=10)
-        self.stop_btn.pack(side=tk.LEFT, padx=5)
-
-        # 当前分类标签
-        self.category_label = ttk.Label(
-            left_frame,
-            text="",
-            font=("Microsoft YaHei UI", 12, "bold"),
-            foreground="#0078d4"
-        )
-        self.category_label.pack(side=tk.TOP, anchor=tk.W, pady=(0, 5))
-
-        # 中间内容区域 - 占据剩余空间
-        middle_frame = ttk.Frame(left_frame)
-        middle_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, pady=(0, 10))
-
-        # 脚本列表（树形：分类 -> 脚本，随客户端动态显示/隐藏）
-        list_frame = ttk.LabelFrame(middle_frame, text="功能 / 脚本", padding="8")
-        list_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 10))
-
-        self.script_tree = ttk.Treeview(
-            list_frame,
-            show="tree",
-            selectmode=tk.BROWSE,
-            height=12,
-        )
-        self.script_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.script_tree.yview)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.script_tree.config(yscrollcommand=scrollbar.set)
-        self.script_tree.bind('<Double-Button-1>', self._on_tree_double_click)
-        self.script_tree.bind('<<TreeviewSelect>>', self._on_tree_select)
-        # 从树拖入任务队列
-        self.script_tree.bind('<ButtonPress-1>', self._on_list_drag_start)
-        self.script_tree.bind('<B1-Motion>', self._on_list_drag_motion)
-        self.script_tree.bind('<ButtonRelease-1>', self._on_list_drag_end)
-        # 鼠标抬起时展开/折叠分类节点（避免按下即触发，与拖拽到队列冲突）
-        self.script_tree.bind('<ButtonRelease-1>', self._on_tree_release, add='+')
+        nav_widget = QFrame(self.splitter)
+        nav_widget.setObjectName("navPane")
+        nav_widget.setMinimumWidth(230)
+        nav_widget.setMaximumWidth(320)
+        nav_layout = QVBoxLayout(nav_widget)
+        nav_layout.setContentsMargins(8, 8, 8, 8)
+        nav_layout.setSpacing(4)
+        nav_title = QLabel("功能导航", nav_widget)
+        nav_title.setObjectName("navTitle")
+        nav_layout.addWidget(nav_title)
+        self.script_tree = QTreeWidget(nav_widget)
+        self.script_tree.setObjectName("script_tree")
+        self.script_tree.setHeaderHidden(True)
+        self.script_tree.setFrameShape(QFrame.Shape.NoFrame)
+        self.script_tree.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.script_tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.script_tree.setIndentation(14)
+        self.script_tree.setAlternatingRowColors(False)
+        self.script_tree.setWordWrap(False)
+        self.script_tree.setTextElideMode(Qt.TextElideMode.ElideRight)
+        # 迁移时遗漏的信号连接：选择脚本/分类后重建参数区，双击脚本直接执行。
+        self.script_tree.currentItemChanged.connect(self._on_tree_select)
+        self.script_tree.itemDoubleClicked.connect(self._on_tree_double_click)
+        nav_layout.addWidget(self.script_tree, 1)
         # iid -> {"script": 脚本配置, "category": 分类}
         self.tree_script_map = {}
+        self._tree_items = {}
 
-        # 参数配置面板
-        self.params_frame = ttk.LabelFrame(middle_frame, text="参数配置", padding="8")
-        self.params_frame.pack(fill=tk.X, pady=(0, 10))
+        workspace_widget = QWidget(self.splitter)
+        workspace_widget.setObjectName("workspacePane")
+        work_layout = QVBoxLayout(workspace_widget)
+        work_layout.setContentsMargins(10, 0, 0, 0)
+        work_layout.setSpacing(6)
 
-        # 数据预览面板（仅下单显示）
-        self.preview_frame = ttk.LabelFrame(middle_frame, text="数据预览", padding="3")
-        # 初始隐藏
+        self.category_label = QLabel("", workspace_widget)
+        self.category_label.setObjectName("workspaceTitle")
+        work_layout.addWidget(self.category_label)
 
-        # 预览Treeview + 滚动条（grid 避免滚动条被挤掉）
-        tree_wrap = ttk.Frame(self.preview_frame)
-        tree_wrap.pack(fill=tk.BOTH, expand=True)
+        # 参数配置：params_host 承载「分类级输出目录」行 + params_frame。
+        # 按内容收起，避免控件只有一两行却把整个区域拉得非常高。
+        self.params_host = QWidget(workspace_widget)
+        host_layout = QVBoxLayout(self.params_host)
+        host_layout.setContentsMargins(0, 0, 0, 0)
+        host_layout.setSpacing(6)
+        self.params_frame = QGroupBox("参数配置", self.params_host)
+        self.params_frame.setLayout(QGridLayout())
+        self.params_frame.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
+        )
+        host_layout.addWidget(self.params_frame)
+        work_layout.addWidget(self.params_host, 0)
 
-        self.preview_tree = ttk.Treeview(tree_wrap, show="headings", height=5)
-        v_scroll = ttk.Scrollbar(tree_wrap, orient=tk.VERTICAL, command=self.preview_tree.yview)
-        h_scroll = ttk.Scrollbar(tree_wrap, orient=tk.HORIZONTAL, command=self.preview_tree.xview)
-        self.preview_tree.configure(xscrollcommand=h_scroll.set, yscrollcommand=v_scroll.set)
+        # 执行说明：把参数区下方的留白变成有用的上下文信息。
+        self.work_info_frame = QGroupBox("执行说明", workspace_widget)
+        self.work_info_frame.setObjectName("workInfoPanel")
+        self.work_info_frame.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum
+        )
+        info_layout = QVBoxLayout(self.work_info_frame)
+        info_layout.setContentsMargins(8, 6, 8, 6)
+        info_layout.setSpacing(4)
+        self.work_info_label = QLabel("", self.work_info_frame)
+        self.work_info_label.setObjectName("hintLabel")
+        self.work_info_label.setWordWrap(True)
+        info_layout.addWidget(self.work_info_label)
+        self.work_info_meta = QLabel("", self.work_info_frame)
+        self.work_info_meta.setObjectName("mutedLabel")
+        self.work_info_meta.setWordWrap(True)
+        info_layout.addWidget(self.work_info_meta)
+        work_layout.addWidget(self.work_info_frame, 0)
 
-        self.preview_tree.grid(row=0, column=0, sticky="nsew")
-        v_scroll.grid(row=0, column=1, sticky="ns")
-        h_scroll.grid(row=1, column=0, sticky="ew")
-        tree_wrap.grid_rowconfigure(0, weight=1)
-        tree_wrap.grid_columnconfigure(0, weight=1)
+        # 执行流程：无需 Excel 预览时占据工作区剩余空间，避免大片空白。
+        self.work_flow_frame = QGroupBox("执行流程", workspace_widget)
+        self.work_flow_frame.setObjectName("workFlowPanel")
+        flow_layout = QVBoxLayout(self.work_flow_frame)
+        flow_layout.setContentsMargins(8, 6, 8, 6)
+        self.work_flow_label = QLabel("", self.work_flow_frame)
+        self.work_flow_label.setObjectName("flowLabel")
+        self.work_flow_label.setWordWrap(True)
+        self.work_flow_label.setAlignment(Qt.AlignmentFlag.AlignTop)
+        flow_layout.addWidget(self.work_flow_label, 1)
+        work_layout.addWidget(self.work_flow_frame, 1)
 
-        # 预览信息标签
-        self.preview_info = ttk.Label(self.preview_frame, text="选择Excel文件后显示数据预览", foreground="gray")
-        self.preview_info.pack(anchor=tk.W, pady=(3, 0))
+        # 数据预览（QTableView + 只读模型）
+        self.preview_frame = QGroupBox("数据预览", workspace_widget)
+        preview_layout = QVBoxLayout(self.preview_frame)
+        preview_layout.setContentsMargins(6, 6, 6, 6)
+        self.preview_model = ExcelPreviewModel()
+        self.preview_tree = QTableView(self.preview_frame)
+        self.preview_tree.setObjectName("previewTable")
+        self.preview_tree.setModel(self.preview_model)
+        self.preview_tree.setAlternatingRowColors(True)
+        self.preview_tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.preview_tree.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.preview_tree.verticalHeader().setVisible(False)
+        self.preview_tree.horizontalHeader().setStretchLastSection(True)
+        preview_layout.addWidget(self.preview_tree, 1)
+        self.preview_info = QLabel("选择Excel文件后显示数据预览", self.preview_frame)
+        self.preview_info.setObjectName("hintLabel")
+        preview_layout.addWidget(self.preview_info)
+        work_layout.addWidget(self.preview_frame, 1)
 
-        # 右侧：使用 Notebook 容纳各标签页（运行日志 / 任务历史 / 任务中心 /
-        # 定时任务 / 结果比对 / 报告中心），显示与顺序可由「设置 → 右侧标签页」自定义。
+        # 操作按钮
+        self.btn_frame = QWidget(workspace_widget)
+        btn_layout = QHBoxLayout(self.btn_frame)
+        btn_layout.setContentsMargins(0, 4, 0, 0)
+        btn_layout.addStretch(1)
+        self.execute_btn = QPushButton("执行", self.btn_frame)
+        self.execute_btn.setObjectName("executeButton")
+        self.execute_btn.setIcon(icon("play", "#ffffff", 16))
+        self.execute_btn.setFixedWidth(120)
+        self.execute_btn.clicked.connect(self._execute_script)
+        self.stop_btn = QPushButton("停止", self.btn_frame)
+        self.stop_btn.setObjectName("stopButton")
+        self.stop_btn.setIcon(icon("stop", PALETTE["danger"], 16))
+        self.stop_btn.setFixedWidth(100)
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self._stop_script)
+        btn_layout.addWidget(self.execute_btn)
+        btn_layout.addWidget(self.stop_btn)
+        work_layout.addWidget(self.btn_frame)
+
+        self.splitter.addWidget(nav_widget)
+        self.splitter.addWidget(workspace_widget)
         self._build_right_notebook()
+        root.addWidget(self.splitter, 1)
 
-        # 状态栏：钉在窗口底部（始终可见，矮窗口也不会被裁切），
-        # 但左右加 10px 内边距与主面板对齐，避免「分层」的割裂感
-        status_outer = ttk.Frame(self.root, padding=(10, 0, 10, 0))
-        status_outer.grid(row=1, column=0, sticky="ew")
-
-        # 顶部细线分隔，替代原先加重的 SUNKEN 立体凹陷，与主面板风格保持一致
-        ttk.Separator(status_outer, orient=tk.HORIZONTAL).pack(side=tk.TOP, fill=tk.X)
-
-        status_frame = ttk.Frame(status_outer, padding=(2, 4))
-        status_frame.pack(side=tk.TOP, fill=tk.X)
-
-        self.status_label = ttk.Label(
-            status_frame, text="就绪", anchor=tk.W
-        )
-        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-
-        self.level_label = ttk.Label(
-            status_frame, text=f"日志: {self.log_level.get()}", anchor=tk.CENTER,
-            width=12
-        )
-        self.level_label.pack(side=tk.LEFT, padx=(8, 0))
-
-        self.time_label = ttk.Label(
-            status_frame, text="", anchor=tk.E, width=18
-        )
-        self.time_label.pack(side=tk.LEFT, padx=(8, 0))
+        # ---------- 底部状态栏 ----------
+        self.status_bar = QStatusBar(self)
+        self.setStatusBar(self.status_bar)
+        self.status_label = QLabel("就绪", self.status_bar)
+        self.status_bar.addWidget(self.status_label, 1)
+        self.level_label = QLabel(f"日志: {self.log_level.get()}", self.status_bar)
+        self.level_label.setMinimumWidth(100)
+        self.status_bar.addPermanentWidget(self.level_label)
+        self.time_label = QLabel("", self.status_bar)
+        self.time_label.setMinimumWidth(140)
+        self.status_bar.addPermanentWidget(self.time_label)
 
         # 构建左侧「分类 -> 脚本」树，默认选中「下单」
         self._build_script_tree()
         self._select_category("下单")
 
-        # 左右分栏比例：sash 位置占整体宽度的比例
-        #   0.5 = 五五分 | 0.6 = 左6右4 | 0.8 = 左8右2（改这里即可调默认比例）
-        self.pane_ratio = 0.5
-        # 必须等窗口真正显示（<Map>）后再设置 sash，否则 winfo_width 为 1 -> 比例失效
-        self.root.bind("<Map>", self._on_first_map)
-        # 全局捕获鼠标释放，用于「从脚本列表拖入任务队列」的落点判定
-        self.root.bind("<ButtonRelease-1>", self._on_global_drop)
-        # 窗口缩放时按比例保持
-        self.paned.bind("<Configure>", lambda e: self._apply_pane_ratio())
+        # 运行时间刷新（QTimer 200ms）
+        self._tick = QTimer(self)
+        self._tick.setInterval(200)
+        self._tick.timeout.connect(self._tick_timer)
+        self._tick.start()
+
+        # xlsx_file 变化仍触发 Excel 预览
+        self.xlsx_file.changed.connect(self._preview_excel)
+        # 客户端下拉：初始化后再连接，避免 addItems 时误触发
+        self.client_combo.currentTextChanged.connect(self._on_client_change)
+
+        # 全局捕获鼠标事件，用于「从脚本列表拖入任务队列」及树节点展开/折叠
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+
+        # 首次显示后应用一次 5:5 分栏比例
+        QTimer.singleShot(0, self._apply_pane_ratio)
+        QTimer.singleShot(100, self._apply_pane_ratio)
 
     # ====================== 右侧面板标签页（显示/隐藏 + 顺序） ======================
+    def _new_tab_holder(self):
+        holder = QWidget(self.right_notebook)
+        holder.setLayout(QVBoxLayout(holder))
+        holder.layout().setContentsMargins(5, 5, 5, 5)
+        return holder
+
+    def _attach_panel(self, holder, panel):
+        """把面板挂到标签页容器（部分面板会在构造时自行 addWidget）。"""
+        layout = holder.layout()
+        if layout.indexOf(panel) < 0:
+            layout.addWidget(panel)
+
     def _build_right_notebook(self):
-        """构建右侧标签页 Notebook。
+        """构建右侧 QTabWidget。
 
         面板实例始终创建并常驻（保留任务中心/报告中心等内部状态），
-        挂载到 Notebook 与顺序由 self._right_tabs（用户配置）控制。
+        挂载到 QTabWidget 与顺序由 self._right_tabs（用户配置）控制。
         """
-        self.right_notebook = ttk.Notebook(self.paned)
-        self.paned.add(self.right_notebook, weight=1)
+        self.right_notebook = QTabWidget(self.splitter)
+        self.right_notebook.setTabsClosable(False)
+        self.right_notebook.setIconSize(QSize(14, 14))
+        self.right_notebook.setUsesScrollButtons(True)
+        self.right_notebook.setDocumentMode(True)
+        self.right_notebook.setMinimumWidth(500)
         self._right_panels = {}
 
         # —— 运行日志标签页 ——
-        log_frame = ttk.Frame(self.right_notebook, padding="5")
-        self._right_panels["运行日志"] = {"frame": log_frame, "name": "运行日志"}
-
-        # 搜索工具条（底部）：关键字搜索 + ↑/↓ 定位 + 跟随滚动 + 清除搜索/清除日志
-        search_bar = ttk.Frame(log_frame)
-        search_bar.pack(side=tk.BOTTOM, fill=tk.X, pady=(5, 0))
-
-        # 右侧操作：清空日志（清空全部日志；搜索框文字删空时也会自动清除搜索状态）
-        ttk.Button(
-            search_bar, text="清空日志", width=7, command=self._clear_log
-        ).pack(side=tk.RIGHT)
-
-        # 左侧：搜索框 + ↑/↓ + 计数 + 跟随滚动
-        self.log_search_var = tk.StringVar()
-        log_search_entry = ttk.Entry(
-            search_bar, textvariable=self.log_search_var, width=22
-        )
-        log_search_entry.pack(side=tk.LEFT, padx=(0, 2))
-        log_search_entry.bind(
-            "<Return>", lambda e: self._log_search_find(forward=True)
-        )
-        log_search_entry.bind(
-            "<Shift-Return>", lambda e: self._log_search_find(forward=False)
-        )
-        log_search_entry.bind(
-            "<KeyRelease>", self._on_log_search_key_release
-        )
-        ttk.Button(
-            search_bar, text="↑", width=3,
-            command=lambda: self._log_search_find(forward=False)
-        ).pack(side=tk.LEFT, padx=(0, 2))
-        ttk.Button(
-            search_bar, text="↓", width=3,
-            command=lambda: self._log_search_find(forward=True)
-        ).pack(side=tk.LEFT, padx=(0, 2))
-
-        self.log_search_info = ttk.Label(
-            search_bar, text="0/0", foreground="#444", width=6, anchor=tk.W
-        )
-        self.log_search_info.pack(side=tk.LEFT, padx=(4, 0))
-
-        self.log_autoscroll_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            search_bar, text="跟随滚动", variable=self.log_autoscroll_var,
-            command=self._on_log_autoscroll_toggle
-        ).pack(side=tk.LEFT, padx=(6, 0))
-
-        self.log_text = ColoredLogText(
-            log_frame,
-            font=("Consolas", 9),
-            state=tk.DISABLED,
-            wrap=tk.WORD,
-            bg="#1e1e1e",
-            fg="#d4d4d4",
-            insertbackground="#d4d4d4",
-            width=30
-        )
-        self.log_text.pack(fill=tk.BOTH, expand=True)
+        log_holder = self._new_tab_holder()
+        self.log_panel = LogPanel(log_holder)
+        self._attach_panel(log_holder, self.log_panel)
+        self._right_panels["运行日志"] = {"frame": log_holder, "name": "运行日志"}
 
         # —— 任务历史标签页 ——
-        history_frame = ttk.Frame(self.right_notebook, padding="5")
-        self._right_panels["任务历史"] = {"frame": history_frame, "name": "任务历史"}
-        self.history_panel = HistoryPanel(history_frame, self)
+        history_holder = self._new_tab_holder()
+        self.history_panel = HistoryPanel(history_holder, self)
+        self._attach_panel(history_holder, self.history_panel)
+        self._right_panels["任务历史"] = {"frame": history_holder, "name": "任务历史"}
 
         # —— 任务中心标签页 ——
-        task_frame = ttk.Frame(self.right_notebook, padding="5")
-        self._right_panels["任务中心"] = {"frame": task_frame, "name": "任务中心"}
-        self.task_center = TaskCenter(task_frame, self)
+        task_holder = self._new_tab_holder()
+        self.task_center = TaskCenter(task_holder, self)
+        self._attach_panel(task_holder, self.task_center)
+        self._right_panels["任务中心"] = {"frame": task_holder, "name": "任务中心"}
 
         # —— 定时任务标签页 ——
-        sched_frame = ttk.Frame(self.right_notebook, padding="5")
-        self._right_panels["定时任务"] = {"frame": sched_frame, "name": "定时任务"}
-        self.scheduler_view = SchedulerPanel(sched_frame, self)
+        sched_holder = self._new_tab_holder()
+        self.scheduler_view = SchedulerPanel(sched_holder, self)
+        self._attach_panel(sched_holder, self.scheduler_view)
         # 创建定时任务调度器（后台线程）
         self.scheduler = TaskScheduler(self)
         self.scheduler_view.bind_scheduler(self.scheduler)
+        self._right_panels["定时任务"] = {"frame": sched_holder, "name": "定时任务"}
 
-        # —— 结果比对待办标签页 ——
-        compare_frame = ttk.Frame(self.right_notebook, padding="5")
-        self._right_panels["结果比对"] = {"frame": compare_frame, "name": "结果比对"}
-        self.compare_panel = ComparePanel(compare_frame, self)
+        # —— 结果比对标签页 ——
+        compare_holder = self._new_tab_holder()
+        self.compare_panel = ComparePanel(compare_holder, self)
+        self._attach_panel(compare_holder, self.compare_panel)
+        self._right_panels["结果比对"] = {"frame": compare_holder, "name": "结果比对"}
 
         # —— 交易系统设置报告中心 ——
-        report_frame = ttk.Frame(self.right_notebook, padding="5")
-        self._right_panels["报告中心"] = {"frame": report_frame, "name": "报告中心"}
-        self.report_center = SettingsReportPanel(report_frame, self)
-        self._report_frame = report_frame
+        report_holder = self._new_tab_holder()
+        self.report_center = SettingsReportPanel(report_holder, self)
+        self._attach_panel(report_holder, self.report_center)
+        self._right_panels["报告中心"] = {"frame": report_holder, "name": "报告中心"}
+        self._report_frame = report_holder
 
         # 按用户配置挂载可见标签页
         self._apply_right_tabs()
+        self.splitter.addWidget(self.right_notebook)
 
     def _apply_right_tabs(self):
-        """按用户配置（显示 + 顺序）重建右侧 Notebook 的标签页挂载。"""
-        if not hasattr(self, "right_notebook"):
+        """按用户配置（显示 + 顺序）重建右侧 QTabWidget 的标签页挂载。"""
+        if not hasattr(self, "right_notebook") or self.right_notebook is None:
             return
         # 先卸载全部已挂载标签页（面板实例保留，状态不丢）
-        for child in list(self.right_notebook.tabs()):
-            self.right_notebook.forget(child)
+        while self.right_notebook.count():
+            self.right_notebook.removeTab(0)
         # 按配置顺序挂载可见标签页
         for key in self._right_tabs:
             panel = self._right_panels.get(key)
             if panel is None:
                 continue
-            self.right_notebook.add(panel["frame"], text=panel["name"])
+            index = self.right_notebook.insertTab(
+                self.right_notebook.count(), panel["frame"], panel["name"]
+            )
+            self.right_notebook.setTabIcon(index, tab_icon(key, PALETTE["accent"]))
 
     def _open_right_tabs_dialog(self):
         """打开「设置 → 右侧标签页」对话框，确定后应用并持久化。"""
-        dlg = RightTabsDialog(self.root, self._right_tabs)
-        if dlg.result is not True:
+        dlg = RightTabsDialog(self, self._right_tabs)
+        if dlg.exec() != RightTabsDialog.DialogCode.Accepted or dlg.result is not True:
             return  # 用户取消
         self._right_tabs = dlg.vis_order
         self.user_config["right_tabs"] = self._right_tabs
@@ -786,47 +984,55 @@ class AutomationGUI:
         self._apply_right_tabs()
         self._log(f"[设置] 已更新右侧标签页: {'、'.join(self._right_tabs)}")
 
-    def _on_first_map(self, event):
-        """窗口首次显示后应用一次分栏比例，随后解绑"""
-        self.root.unbind("<Map>")
-        # 窗口完全显示后再布局分隔条
-        self.root.after(20, self._apply_pane_ratio)
-        self.root.after(100, self._apply_pane_ratio)
-
     def _apply_pane_ratio(self):
-        """按固定比例设置左右分隔条位置（不受右侧标签页数量影响）"""
-        w = self.paned.winfo_width()
-        if w <= 1:
+        """设置三栏初始宽度：导航 230~320px，其余按 38:62 分配。"""
+        total = self.splitter.width()
+        if total <= 1:
             return  # 窗口尚未绘制，宽度无效，跳过
-        target = int(w * self.pane_ratio)
-        if getattr(self, "_last_sash", None) == target:
+        nav = min(320, max(230, int(total * 0.18)))
+        rest = total - nav
+        work = int(rest * self.pane_ratio)
+        sizes = (nav, work, rest - work)
+        if getattr(self, "_last_sash", None) == sizes:
             return  # 位置未变则跳过，避免与拖动/自身触发形成死循环
-        self._last_sash = target
-        self.paned.sashpos(0, target)
+        self._last_sash = sizes
+        self.splitter.setSizes(list(sizes))
 
+    # ====================== 脚本树 ======================
     def _build_script_tree(self):
         """重建左侧「一级模块 -> 分类 -> 脚本」树。"""
-        self.script_tree.delete(*self.script_tree.get_children())
+        self.script_tree.clear()
         self.tree_script_map.clear()
+        self._tree_items.clear()
         scripts_config = get_scripts_config(self.client_id)
+        module_font = QFont("Microsoft YaHei UI", 9)
+        module_font.setBold(True)
         for module, categories in MODULE_GROUPS.items():
             available = [c for c in categories if scripts_config.get(c)]
             if not available:
                 continue
             module_iid = f"module::{module}"
-            self.script_tree.insert(
-                "", tk.END, iid=module_iid, text=module, open=(module == "行情交易")
-            )
+            module_item = QTreeWidgetItem([module])
+            module_item.setData(0, Qt.ItemDataRole.UserRole, module_iid)
+            module_item.setFont(0, module_font)
+            module_item.setForeground(0, QBrush(QColor(PALETTE["text"])))
+            module_item.setIcon(0, module_icon(module, PALETTE["accent"]))
+            module_item.setExpanded(module == "行情交易")
+            self.script_tree.addTopLevelItem(module_item)
+            self._tree_items[module_iid] = module_item
             for category in available:
                 scripts = scripts_config[category]
                 # 超级策略和交易系统设置本身就是一级模块，避免显示同名中间节点。
                 if len(categories) == 1 and category == module:
-                    parent_iid = module_iid
+                    parent_item = module_item
                 else:
                     parent_iid = f"cat::{category}"
-                    self.script_tree.insert(
-                        module_iid, tk.END, iid=parent_iid, text=category, open=False
-                    )
+                    parent_item = QTreeWidgetItem([category])
+                    parent_item.setData(0, Qt.ItemDataRole.UserRole, parent_iid)
+                    parent_item.setForeground(0, QBrush(QColor(PALETTE["text_secondary"])))
+                    parent_item.setIcon(0, category_icon(category, PALETTE["text_secondary"]))
+                    module_item.addChild(parent_item)
+                    self._tree_items[parent_iid] = parent_item
                 for s in scripts:
                     # iid 必须唯一：查询类脚本共用驱动文件，故用 query_key 区分；
                     # 中泰等客户端脚本重定向后 path 可能重复，故再拼上脚本名。
@@ -834,8 +1040,22 @@ class AutomationGUI:
                         f"script::{category}::{s.get('query_key') or s['path']}"
                         f"::{s['name']}"
                     )
-                    self.script_tree.insert(parent_iid, tk.END, iid=sid_iid, text=s["name"])
+                    script_item = QTreeWidgetItem([s["name"]])
+                    script_item.setData(0, Qt.ItemDataRole.UserRole, sid_iid)
+                    script_item.setToolTip(0, s["name"])
+                    script_item.setIcon(0, category_icon(category, PALETTE["text_muted"]))
+                    parent_item.addChild(script_item)
                     self.tree_script_map[sid_iid] = {"script": s, "category": category}
+                    self._tree_items[sid_iid] = script_item
+
+    def _find_tree_item(self, iid):
+        return self._tree_items.get(iid)
+
+    @staticmethod
+    def _item_iid(item):
+        if item is None:
+            return ""
+        return item.data(0, Qt.ItemDataRole.UserRole) or ""
 
     def _format_current_function(self, category, script_name=None):
         """拼出「当前功能」的完整面包屑：一级模块 / 分类 / 脚本（如选中具体脚本）"""
@@ -852,81 +1072,70 @@ class AutomationGUI:
         """选中某个功能分类（来自树节点或功能菜单）"""
         self.current_category = category
         self.current_script_name = None
-        self.category_label.config(text=f"当前功能: {self._format_current_function(category)}")
-        # 仅展开所属一级模块；分类节点保持折叠，避免运行后默认展开（如「下单」）。
+        self.category_label.setText(f"当前功能: {self._format_current_function(category)}")
+        # 仅展开所属一级模块；分类节点保持折叠。
         module = get_module_for_category(category)
-        module_iid = f"module::{module}"
-        if module and self.script_tree.exists(module_iid):
-            self.script_tree.item(module_iid, open=True)
-            self.script_tree.update_idletasks()
-            self.script_tree.after_idle(
-                lambda i=module_iid: self.script_tree.see(i)
-            )
-            self.script_tree.after(
-                80, lambda i=module_iid: self.script_tree.see(i)
+        module_item = self._find_tree_item(f"module::{module}")
+        if module_item is not None:
+            module_item.setExpanded(True)
+            self.script_tree.scrollToItem(module_item)
+            QTimer.singleShot(
+                80, lambda i=module_item: self.script_tree.scrollToItem(i)
             )
         # 清空脚本选择（避免沿用上一次选中的具体脚本）
-        cur_sel = self.script_tree.selection()
-        if cur_sel:
-            self.script_tree.selection_remove(*cur_sel)
+        self.script_tree.clearSelection()
         self._rebuild_params()
-        # 仅 Excel 驱动分类显示数据预览（其它分类隐藏并清空残留数据）
+        self._update_work_info()
         self._update_preview_visibility(category in EXCEL_REQUIRED_CATEGORIES)
         self._log(f"切换分类: {category}")
         self.logger.info(f"切换分类: {category}")
-        # 空闲时同步状态栏（运行中不覆盖）
         if not self.is_running:
             self._set_status(f"就绪 - 当前功能: {self._format_current_function(category)}")
 
-    def _on_tree_select(self, event=None):
+    def _on_tree_select(self, *args):
         """树选择事件：脚本节点 -> 选中脚本；分类节点 -> 设为当前功能并展开"""
-        sel = self.script_tree.selection()
-        if not sel:
+        item = self.script_tree.currentItem()
+        if item is None:
             return
-        iid = sel[0]
-        item = self.tree_script_map.get(iid)
-        if item:
-            # 选中具体脚本
-            self.current_category = item["category"]
-            self.current_script_name = item["script"]["name"]
-            self.category_label.config(
-                text=f"当前功能: {self._format_current_function(item['category'], item['script']['name'])}"
+        iid = self._item_iid(item)
+        tree_item = self.tree_script_map.get(iid)
+        if tree_item:
+            self.current_category = tree_item["category"]
+            self.current_script_name = tree_item["script"]["name"]
+            self.category_label.setText(
+                f"当前功能: {self._format_current_function(tree_item['category'], tree_item['script']['name'])}"
             )
             self._rebuild_params()
             self._update_paths_for_selected_script()
             self._update_params_for_selected_script()
         elif iid.startswith("cat::"):
-            # 选中分类节点：设为当前功能（展开/折叠改到鼠标抬起时处理，见 _on_tree_release）
             category = iid.split("::", 1)[1]
             self.current_category = category
             self.current_script_name = None
-            self.category_label.config(text=f"当前功能: {self._format_current_function(category)}")
+            self.category_label.setText(f"当前功能: {self._format_current_function(category)}")
             self._rebuild_params()
-            # 仅下单显示数据预览（其它分类隐藏并清空残留数据）
+            self._update_paths_for_selected_script()
+            self._update_category_output_panel(category)
             self._update_preview_visibility(category == "下单")
         else:
-            # 一级模块节点只负责展开/折叠，不把模块名当成可执行分类；
-            # 但仍更新「当前功能」标签，给出当前所在的模块层级反馈。
             module = iid.split("::", 1)[1]
-            self.category_label.config(text=f"当前功能: {self._format_current_function(module)}")
+            self.category_label.setText(f"当前功能: {self._format_current_function(module)}")
             self._update_preview_visibility(False)
-        # 确保选中项在视口中可见（_rebuild_params 会改变参数面板尺寸，
-        # 进而压缩脚本树区域——list_frame 用 expand=True）。仅 after_idle 不够，
-        # resize 通常在下一次事件循环才真正生效，需配合短延迟做兜底。
-        self.script_tree.update_idletasks()
-        self.script_tree.after_idle(lambda i=iid: self.script_tree.see(i))
-        self.script_tree.after(80, lambda i=iid: self.script_tree.see(i))
+        self._update_work_info()
+        self.script_tree.scrollToItem(item)
+        QTimer.singleShot(80, lambda i=item: self.script_tree.scrollToItem(i))
 
-    def _on_tree_double_click(self, event):
-        """双击树：仅当双击具体脚本节点时才执行，双击分类/模块节点不执行，
-        但需标记抑制紧接着的第二次释放翻转，使双击根节点等价于单击一次。"""
-        iid = self.script_tree.identify_row(event.y)
+    def _on_tree_double_click(self, item=None, column=0):
+        """双击树：仅当双击具体脚本节点时才执行。"""
+        if item is None:
+            item = self.script_tree.currentItem()
+        iid = self._item_iid(item)
         if not iid or iid not in self.tree_script_map:
             self._suppress_next_release = True
-            return  # 分类/模块节点：不执行
+            return
         self._execute_script()
 
-    # ====================== 任务历史标签页（已拆分为 gui/history_panel.py 的 HistoryPanel） ======================
+    # ====================== 任务历史标签页 ======================
     def _refresh_history(self):
         """刷新任务历史：转发给历史面板（任务中心/定时任务仍按此回调刷新）"""
         if hasattr(self, "history_panel"):
@@ -937,20 +1146,121 @@ class AutomationGUI:
         if hasattr(self, "history_panel"):
             self.history_panel.clear_history()
 
+    # ====================== 路径与输出目录 ======================
     def _update_paths_for_selected_script(self):
-        """根据当前选中的脚本更新路径显示"""
+        """根据当前选中的脚本更新路径显示。"""
         script = self._get_selected_script()
         if not script:
+            self.txt_path.set("")
+            self.xls_path.set("")
             return
         output_dir = get_output_dir(self.user_config, self.current_category)
         filename = get_script_filename(script["name"])
         self.txt_path.set(os.path.join(output_dir, f"{filename}.txt"))
         self.xls_path.set(os.path.join(output_dir, f"{filename}.xls"))
 
+    CATEGORY_SHARED_OUTPUT = ("查询", "通知查询", "结算单", "组合申报")
+
+    def _category_output_info(self, category):
+        """返回 (可显示的目录, 说明文字)；该分类不适用时返回 (None, None)。"""
+        if category not in self.CATEGORY_SHARED_OUTPUT:
+            return None, None
+        directory = get_output_dir(self.user_config, category)
+        if category == "组合申报":
+            return directory, "查询类脚本共用此目录"
+        return directory, "该分类下所有脚本共用此目录，文件名按脚本自动生成"
+
+    def _update_category_output_panel(self, category):
+        """在参数面板顶部插入「分类级输出目录」一行。"""
+        directory, hint = self._category_output_info(category)
+        if not directory:
+            return
+
+        host_layout = self.params_host.layout()
+        holder = QWidget(self.params_host)
+        holder_layout = QVBoxLayout(holder)
+        holder_layout.setContentsMargins(0, 0, 0, 0)
+        holder_layout.setSpacing(4)
+
+        head = QWidget(holder)
+        head_layout = QHBoxLayout(head)
+        head_layout.setContentsMargins(0, 0, 0, 0)
+        head_layout.addWidget(QLabel("输出目录:", head))
+        path_var = StringVar(value=directory)
+        path_edit = self._new_line_edit(head, path_var)
+        head_layout.addWidget(path_edit, 1)
+        btn_open = QPushButton("打开目录", head)
+        btn_open.clicked.connect(lambda _checked=False, d=directory: self._open_output_dir(d))
+        btn_change = QPushButton("更改…", head)
+        btn_change.clicked.connect(
+            lambda _checked=False, c=category, v=path_var: self._change_category_dir(c, v)
+        )
+        head_layout.addWidget(btn_open)
+        head_layout.addWidget(btn_change)
+        holder_layout.addWidget(head)
+
+        hint_label = QLabel(hint, holder)
+        hint_label.setObjectName("hintLabel")
+        holder_layout.addWidget(hint_label)
+        line = QFrame(holder)
+        line.setFrameShape(QFrame.Shape.HLine)
+        holder_layout.addWidget(line)
+
+        host_layout.insertWidget(0, holder)
+
+    def _open_output_dir(self, directory):
+        """打开输出目录；不存在时先创建（默认桌面目录通常存在）。"""
+        try:
+            if directory and not os.path.isdir(directory):
+                os.makedirs(directory, exist_ok=True)
+            open_path(directory)
+        except Exception as exc:
+            show_warning(self, "提示", f"无法打开目录：{exc}")
+
+    def _change_category_dir(self, category, path_var):
+        """更改整个分类的输出目录，并同步刷新该分类下各脚本的路径显示。"""
+        current = path_var.get() or get_output_dir(self.user_config, category)
+        path = get_existing_directory(
+            self,
+            f"选择「{category}」分类的输出目录",
+            current if os.path.isdir(current) else "",
+        )
+        if not path:
+            return
+        path = path.replace("/", "\\")
+        set_output_dir(self.user_config, category, path)
+        save_user_config(self.user_config)
+        self._log(f"[配置] 已更新{category}输出目录: {path}")
+        self._rebuild_params()
+        self._update_paths_for_selected_script()
+        if self.current_script_name is None:
+            self._update_category_output_panel(category)
+
+    # ====================== 参数面板 ======================
+    def _clear_params(self):
+        _clear_layout(self.params_frame.layout())
+
     def _rebuild_params(self):
         """根据分类重建参数配置面板"""
-        for w in self.params_frame.winfo_children():
-            w.destroy()
+        self._clear_params()
+        # 清掉上一次「分类级输出目录」行。该行由 insertWidget(0, ...) 插入，
+        # 会把 params_frame 挤到索引 1；必须按对象身份排除，不能只按位置删。
+        host_layout = self.params_host.layout()
+        for index in reversed(range(host_layout.count())):
+            item = host_layout.takeAt(index)
+            widget = item.widget()
+            if widget is self.params_frame:
+                host_layout.insertWidget(index, self.params_frame)
+                continue
+            if widget is not None:
+                widget.hide()
+                widget.setParent(None)
+                widget.deleteLater()
+                continue
+            child = item.layout()
+            if child is not None:
+                _clear_layout(child)
+                child.deleteLater()
 
         if self.current_category == "查询":
             self._build_query_params()
@@ -961,7 +1271,6 @@ class AutomationGUI:
         elif self.current_category == "下单":
             self._build_order_params()
         elif self.current_category == "协议行权":
-            # 协议行权（协议行权参数设置）：Excel 驱动，参数与下单一致
             self._build_order_params()
         elif self.current_category == "组合申报":
             self._build_combo_params()
@@ -976,50 +1285,33 @@ class AutomationGUI:
     def _update_params_for_selected_script(self):
         """根据选中的脚本更新参数面板"""
         if self.current_category not in ("下单", "组合申报", "协议行权"):
-            # 查询/通知查询/结算单/交易系统设置 等：不需要数据预览，隐藏并清空
             self._update_preview_visibility(False)
             return
         script = self._get_selected_script()
         if not script:
             return
 
-        # 先清空参数配置面板
-        for w in self.params_frame.winfo_children():
-            w.destroy()
+        self._clear_params()
 
         if self.current_category == "下单":
-            # 根据脚本决定是否显示数据预览
             order_script_name = get_script_filename(script["name"])
             if order_script_name in ("期权下单_一键导出", "全选撤单"):
-                # 这两个脚本不需要数据预览
                 self._update_preview_visibility(False)
             else:
-                # 其他脚本需要数据预览
                 self._update_preview_visibility(True)
 
-            # 根据脚本更新参数配置面板
             if order_script_name == "全选撤单":
-                # 全选撤单：显示提示信息
-                ttk.Label(
-                    self.params_frame,
-                    text="该功能无需参数配置，点击执行即可。",
-                    foreground="gray"
-                ).pack(pady=20)
+                label = QLabel("该功能无需参数配置，点击执行即可。", self.params_frame)
+                label.setObjectName("hintLabel")
+                self.params_frame.layout().addWidget(label, 0, 0, 1, 3)
             elif order_script_name == "期权下单_一键导出":
-                # 期权下单_一键导出：显示参数配置
                 self._build_export_params()
             else:
-                # 其他脚本：显示订单参数配置
                 self._build_order_params()
         elif self.current_category == "组合申报":
-            # 组合申报不需要数据预览，隐藏并清空残留数据
             self._update_preview_visibility(False)
-            # 全自动脚本与查询脚本使用不同参数
             self._build_combo_params()
         elif self.current_category == "协议行权":
-            # 行权分类按脚本区分参数：协议行权参数设置 需要 Excel 配置；
-            # 协议行权参数查询（通用查询驱动）使用与查询类一致的导出参数
-            # （导出格式/自动打开/TXT与XLS输出路径）。
             if script_needs_excel(self.current_category, script["name"]):
                 self._update_preview_visibility(True)
                 self._build_order_params()
@@ -1027,47 +1319,52 @@ class AutomationGUI:
                 self._update_preview_visibility(False)
                 self._build_query_params()
 
+    def _add_export_format_radios(self, grid, row):
+        grid.addWidget(QLabel("导出格式:", self.params_frame), row, 0)
+        for col, (text, value) in enumerate((("TXT", "txt"), ("XLS", "xls")), start=1):
+            radio = QRadioButton(text, self.params_frame)
+            radio.setChecked(self.export_format.get() == value)
+            radio.toggled.connect(
+                lambda checked, v=value: self.export_format.set(v) if checked else None
+            )
+            grid.addWidget(radio, row, col)
+
+    def _add_path_row(self, grid, row, label_text, var, ext):
+        grid.addWidget(QLabel(label_text, self.params_frame), row, 0)
+        edit = self._new_line_edit(self.params_frame, var)
+        grid.addWidget(edit, row, 1)
+        btn = QPushButton("浏览", self.params_frame)
+        btn.clicked.connect(lambda _checked=False, v=var, e=ext: self._browse_path(v, e))
+        grid.addWidget(btn, row, 2)
+
+    def _add_auto_open_row(self, grid, row):
+        grid.addWidget(QLabel("自动打开文件:", self.params_frame), row, 0)
+        check = QCheckBox("导出后自动打开", self.params_frame)
+        self._bind_checkbox(check, self.auto_open)
+        grid.addWidget(check, row, 1, 1, 2)
+
     def _build_query_params(self):
         """查询类参数"""
-        ttk.Label(self.params_frame, text="导出格式:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        ttk.Radiobutton(self.params_frame, text="TXT", variable=self.export_format, value="txt").grid(row=0, column=1, sticky=tk.W)
-        ttk.Radiobutton(self.params_frame, text="XLS", variable=self.export_format, value="xls").grid(row=0, column=2, sticky=tk.W)
-
-        ttk.Label(self.params_frame, text="自动打开文件:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        ttk.Checkbutton(self.params_frame, text="导出后自动打开", variable=self.auto_open).grid(row=1, column=1, sticky=tk.W, columnspan=2)
-
-        ttk.Label(self.params_frame, text="TXT输出路径:").grid(row=2, column=0, sticky=tk.W, pady=5)
-        txt_entry = ttk.Entry(self.params_frame, textvariable=self.txt_path, width=35)
-        txt_entry.grid(row=2, column=1, sticky=tk.EW, pady=5)
-        ttk.Button(self.params_frame, text="浏览", command=lambda: self._browse_path(self.txt_path, ".txt")).grid(row=2, column=2, padx=5)
-
-        ttk.Label(self.params_frame, text="XLS输出路径:").grid(row=3, column=0, sticky=tk.W, pady=5)
-        xls_entry = ttk.Entry(self.params_frame, textvariable=self.xls_path, width=35)
-        xls_entry.grid(row=3, column=1, sticky=tk.EW, pady=5)
-        ttk.Button(self.params_frame, text="浏览", command=lambda: self._browse_path(self.xls_path, ".xls")).grid(row=3, column=2, padx=5)
-
-        self.params_frame.columnconfigure(1, weight=1)
+        grid = self.params_frame.layout()
+        self._add_export_format_radios(grid, 0)
+        self._add_auto_open_row(grid, 1)
+        self._add_path_row(grid, 2, "TXT输出路径:", self.txt_path, ".txt")
+        self._add_path_row(grid, 3, "XLS输出路径:", self.xls_path, ".xls")
+        grid.setColumnStretch(1, 1)
 
     def _build_order_params(self):
         """下单参数"""
-        # 参数行
-        param_row = ttk.Frame(self.params_frame)
-        param_row.pack(fill=tk.X)
-
-        ttk.Label(param_row, text="Excel文件:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        xlsx_entry = ttk.Entry(param_row, textvariable=self.xlsx_file, width=35)
-        xlsx_entry.grid(row=0, column=1, sticky=tk.EW, pady=5)
-        ttk.Button(param_row, text="选择文件", command=self._browse_xlsx).grid(row=0, column=2, padx=5)
-        param_row.columnconfigure(1, weight=1)
-
-        self.params_frame.columnconfigure(0, weight=1)
+        grid = self.params_frame.layout()
+        grid.addWidget(QLabel("Excel文件:", self.params_frame), 0, 0)
+        edit = self._new_line_edit(self.params_frame, self.xlsx_file)
+        grid.addWidget(edit, 0, 1)
+        btn = QPushButton("选择文件", self.params_frame)
+        btn.clicked.connect(self._browse_xlsx)
+        grid.addWidget(btn, 0, 2)
+        grid.setColumnStretch(1, 1)
 
     def _build_combo_params(self):
-        """组合申报参数：根据选中的脚本显示不同参数
-
-        - 全自动脚本(组合申报_全自动/拆分申报_全自动): 仅需委托数量
-        - 查询类脚本(组合策略持仓查询等): 导出格式/路径/自动打开
-        """
+        """组合申报参数：根据选中的脚本显示不同参数"""
         script = self._get_selected_script()
         if script and script["name"] in self.COMBO_AUTO_SCRIPTS:
             self._build_combo_auto_params()
@@ -1076,160 +1373,128 @@ class AutomationGUI:
 
     def _build_combo_auto_params(self):
         """组合申报/拆分申报全自动：委托数量。"""
-        ttk.Label(self.params_frame, text="委托数量:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        ttk.Spinbox(self.params_frame, from_=1, to=999, textvariable=self.order_qty, width=10).grid(row=0, column=1, sticky=tk.W, pady=5)
-
-        self.params_frame.columnconfigure(1, weight=1)
+        grid = self.params_frame.layout()
+        grid.addWidget(QLabel("委托数量:", self.params_frame), 0, 0)
+        spin = QSpinBox(self.params_frame)
+        spin.setRange(1, 999)
+        self._bind_spinbox(spin, self.order_qty)
+        grid.addWidget(spin, 0, 1)
+        hint = QLabel("该脚本不导出文件，无需设置输出目录。", self.params_frame)
+        hint.setObjectName("hintLabel")
+        grid.addWidget(hint, 1, 0, 1, 2)
+        grid.setColumnStretch(1, 1)
 
     def _build_combo_query_params(self):
         """组合策略查询类脚本：导出格式 / 路径 / 自动打开"""
-        ttk.Label(self.params_frame, text="导出格式:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        ttk.Radiobutton(self.params_frame, text="TXT", variable=self.export_format, value="txt").grid(row=0, column=1, sticky=tk.W)
-        ttk.Radiobutton(self.params_frame, text="XLS", variable=self.export_format, value="xls").grid(row=0, column=2, sticky=tk.W)
-
-        ttk.Label(self.params_frame, text="TXT输出路径:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        txt_entry = ttk.Entry(self.params_frame, textvariable=self.txt_path, width=35)
-        txt_entry.grid(row=1, column=1, sticky=tk.EW, pady=5)
-        ttk.Button(self.params_frame, text="浏览", command=lambda: self._browse_path(self.txt_path, ".txt")).grid(row=1, column=2, padx=5)
-
-        ttk.Label(self.params_frame, text="XLS输出路径:").grid(row=2, column=0, sticky=tk.W, pady=5)
-        xls_entry = ttk.Entry(self.params_frame, textvariable=self.xls_path, width=35)
-        xls_entry.grid(row=2, column=1, sticky=tk.EW, pady=5)
-        ttk.Button(self.params_frame, text="浏览", command=lambda: self._browse_path(self.xls_path, ".xls")).grid(row=2, column=2, padx=5)
-
-        ttk.Label(self.params_frame, text="自动打开文件:").grid(row=3, column=0, sticky=tk.W, pady=5)
-        ttk.Checkbutton(self.params_frame, text="导出后自动打开", variable=self.auto_open).grid(row=3, column=1, sticky=tk.W, columnspan=2)
-
-        self.params_frame.columnconfigure(1, weight=1)
+        grid = self.params_frame.layout()
+        self._add_export_format_radios(grid, 0)
+        self._add_path_row(grid, 1, "TXT输出路径:", self.txt_path, ".txt")
+        self._add_path_row(grid, 2, "XLS输出路径:", self.xls_path, ".xls")
+        self._add_auto_open_row(grid, 3)
+        grid.setColumnStretch(1, 1)
 
     def _build_settings_params(self):
         """交易系统设置参数 - 输出路径可自定义"""
-        ttk.Label(self.params_frame, text="输出路径:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        path_entry = ttk.Entry(self.params_frame, textvariable=self.settings_output_dir, width=35)
-        path_entry.grid(row=0, column=1, sticky=tk.EW, pady=5)
-        ttk.Button(self.params_frame, text="浏览", command=self._browse_settings_dir).grid(row=0, column=2, padx=5)
-
-        ttk.Label(
+        grid = self.params_frame.layout()
+        grid.addWidget(QLabel("输出路径:", self.params_frame), 0, 0)
+        edit = self._new_line_edit(self.params_frame, self.settings_output_dir)
+        grid.addWidget(edit, 0, 1)
+        btn = QPushButton("浏览", self.params_frame)
+        btn.clicked.connect(self._browse_settings_dir)
+        grid.addWidget(btn, 0, 2)
+        hint = QLabel(
+            "测试报告与截图将保存到该目录下（reports / screenshots 子目录）",
             self.params_frame,
-            text="测试报告与截图将保存到该目录下（reports / screenshots 子目录）",
-            foreground="gray"
-        ).grid(row=1, column=0, columnspan=3, sticky=tk.W, pady=5)
-
-        self.params_frame.columnconfigure(1, weight=1)
+        )
+        hint.setObjectName("hintLabel")
+        grid.addWidget(hint, 1, 0, 1, 3)
+        grid.setColumnStretch(1, 1)
 
     def _build_super_strategy_params(self):
-        """超级策略参数：标的选择及是否在开仓前点击"加入标的"。
-
-        组合申报需要选择市场/策略/组合数量（合约一/合约二按持仓派生，不在此选择）。
-        """
+        """超级策略参数：标的选择及是否在开仓前点击"加入标的"。"""
         script = self._get_selected_script() if getattr(self, "script_tree", None) else None
         if script and script["name"] in self.SUPER_STRATEGY_COMBO_SCRIPTS:
             self._build_combination_declare_params()
             return
-        ttk.Label(self.params_frame, text="超级策略标的:").grid(
-            row=0, column=0, sticky=tk.W, pady=5
+        grid = self.params_frame.layout()
+        grid.addWidget(QLabel("超级策略标的:", self.params_frame), 0, 0)
+        combo = QComboBox(self.params_frame)
+        combo.addItems(SUPER_STRATEGY_UNDERLYINGS)
+        combo.setCurrentText(self.super_strategy_underlying.get())
+        combo.currentTextChanged.connect(self.super_strategy_underlying.set)
+        grid.addWidget(combo, 0, 1)
+        check = QCheckBox("加入标的（可选）", self.params_frame)
+        self._bind_checkbox(check, self.super_add_underlying)
+        grid.addWidget(check, 1, 0, 1, 2)
+        hint = QLabel(
+            "执行顺序：选择ETF标的 → 选择策略 → 可选加入标的 → 一键开仓。",
+            self.params_frame,
         )
-        ttk.Combobox(
-            self.params_frame,
-            textvariable=self.super_strategy_underlying,
-            values=SUPER_STRATEGY_UNDERLYINGS,
-            state="readonly",
-            width=28,
-        ).grid(row=0, column=1, sticky=tk.W, pady=5)
-        ttk.Checkbutton(
-            self.params_frame,
-            text="加入标的（可选）",
-            variable=self.super_add_underlying,
-        ).grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=5)
-        ttk.Label(
-            self.params_frame,
-            text=(
-                "执行顺序：选择ETF标的 → 选择策略 → "
-                "可选加入标的 → 一键开仓。"
-            ),
-            foreground="gray",
-        ).grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=5)
-        ttk.Label(
-            self.params_frame,
-            text="注意：选择加入标的请先手动登录。",
-            foreground="#d32f2f",
-            font=("Microsoft YaHei", 9, "bold"),
-        ).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
-        self.params_frame.columnconfigure(1, weight=1)
+        hint.setObjectName("hintLabel")
+        grid.addWidget(hint, 2, 0, 1, 2)
+        warn = QLabel("注意：选择加入标的请先手动登录。", self.params_frame)
+        warn.setObjectName("errorLabel")
+        grid.addWidget(warn, 3, 0, 1, 2)
+        grid.setColumnStretch(1, 1)
 
     def _build_combination_declare_params(self):
-        """组合申报（超级策略分类）参数面板：市场 / 策略（复选）/ 组合数量。
+        """组合申报（超级策略分类）参数面板：市场 / 策略（复选）/ 组合数量。"""
+        grid = self.params_frame.layout()
+        grid.addWidget(QLabel("市场（可多选）:", self.params_frame), 0, 0)
 
-        市场、策略均可用复选框打勾多选；运行时按“市场 × 策略”逐个打开组合申报对话框
-        并组合。合约一 / 合约二 不在此选择——运行期会按对话框下拉候选项与所选策略
-        从持仓派生配对（用户此前已用一键开仓建立对应组合）。
-        """
-        # ---------- 市场 ----------
-        ttk.Label(self.params_frame, text="市场（可多选）:").grid(
-            row=0, column=0, sticky=tk.NW, pady=5
-        )
-        market_frame = ttk.Frame(self.params_frame)
-        market_frame.grid(row=0, column=1, sticky=tk.W, pady=5)
-        for i, m in enumerate(SUPER_STRATEGY_COMBO_MARKETS):
-            ttk.Checkbutton(
-                market_frame, text=m, variable=self.super_combo_market_vars[m]
-            ).grid(row=0, column=i, padx=(0, 10), sticky=tk.W)
-        col = len(SUPER_STRATEGY_COMBO_MARKETS)
-        ttk.Separator(market_frame, orient=tk.VERTICAL).grid(
-            row=0, column=col, sticky=tk.NS, padx=(0, 6)
-        )
-        ttk.Button(
-            market_frame, text="全选", width=4,
-            command=lambda: self._toggle_combo_checkboxes("market", True),
-        ).grid(row=0, column=col + 1, padx=(0, 2))
-        ttk.Button(
-            market_frame, text="全不选", width=5,
-            command=lambda: self._toggle_combo_checkboxes("market", False),
-        ).grid(row=0, column=col + 2)
+        market_row = QWidget(self.params_frame)
+        market_layout = QHBoxLayout(market_row)
+        market_layout.setContentsMargins(0, 0, 0, 0)
+        for market in SUPER_STRATEGY_COMBO_MARKETS:
+            check = QCheckBox(market, market_row)
+            self._bind_checkbox(check, self.super_combo_market_vars[market])
+            market_layout.addWidget(check)
+        market_layout.addSpacing(6)
+        btn_all = QPushButton("全选", market_row)
+        btn_none = QPushButton("全不选", market_row)
+        btn_all.clicked.connect(lambda: self._toggle_combo_checkboxes("market", True))
+        btn_none.clicked.connect(lambda: self._toggle_combo_checkboxes("market", False))
+        market_layout.addWidget(btn_all)
+        market_layout.addWidget(btn_none)
+        market_layout.addStretch(1)
+        grid.addWidget(market_row, 0, 1)
 
-        # ---------- 策略 ----------
-        ttk.Label(self.params_frame, text="策略（可多选，逐个组合）:").grid(
-            row=1, column=0, sticky=tk.NW, pady=5
-        )
-        strategy_frame = ttk.Frame(self.params_frame)
-        strategy_frame.grid(row=1, column=1, sticky=tk.W, pady=5)
-        for i, s in enumerate(SUPER_STRATEGY_COMBO_STRATEGIES):
-            ttk.Checkbutton(
-                strategy_frame, text=s, variable=self.super_combo_strategy_vars[s]
-            ).grid(row=i, column=0, sticky=tk.W)
-        # 全选/全不选按钮行
-        action_row = len(SUPER_STRATEGY_COMBO_STRATEGIES)
-        ttk.Separator(
-            strategy_frame, orient=tk.HORIZONTAL
-        ).grid(row=action_row, column=0, columnspan=2, sticky=tk.EW, pady=(4, 2))
-        ttk.Button(
-            strategy_frame, text="全选", width=4,
-            command=lambda: self._toggle_combo_checkboxes("strategy", True),
-        ).grid(row=action_row + 1, column=0, sticky=tk.W)
-        ttk.Button(
-            strategy_frame, text="全不选", width=5,
-            command=lambda: self._toggle_combo_checkboxes("strategy", False),
-        ).grid(row=action_row + 1, column=1, sticky=tk.W)
+        grid.addWidget(QLabel("策略（可多选，逐个组合）:", self.params_frame), 1, 0)
+        strategy_box = QWidget(self.params_frame)
+        strategy_layout = QVBoxLayout(strategy_box)
+        strategy_layout.setContentsMargins(0, 0, 0, 0)
+        strategy_layout.setSpacing(2)
+        for strategy in SUPER_STRATEGY_COMBO_STRATEGIES:
+            check = QCheckBox(strategy, strategy_box)
+            self._bind_checkbox(check, self.super_combo_strategy_vars[strategy])
+            strategy_layout.addWidget(check)
+        strategy_actions = QWidget(strategy_box)
+        strategy_actions_layout = QHBoxLayout(strategy_actions)
+        strategy_actions_layout.setContentsMargins(0, 4, 0, 0)
+        btn_all = QPushButton("全选", strategy_actions)
+        btn_none = QPushButton("全不选", strategy_actions)
+        btn_all.clicked.connect(lambda: self._toggle_combo_checkboxes("strategy", True))
+        btn_none.clicked.connect(lambda: self._toggle_combo_checkboxes("strategy", False))
+        strategy_actions_layout.addWidget(btn_all)
+        strategy_actions_layout.addWidget(btn_none)
+        strategy_actions_layout.addStretch(1)
+        strategy_layout.addWidget(strategy_actions)
+        grid.addWidget(strategy_box, 1, 1)
 
-        ttk.Label(self.params_frame, text="组合数量:").grid(
-            row=2, column=0, sticky=tk.W, pady=5
-        )
-        ttk.Entry(
+        grid.addWidget(QLabel("组合数量:", self.params_frame), 2, 0)
+        spin = QSpinBox(self.params_frame)
+        spin.setRange(1, 9999)
+        self._bind_spinbox(spin, self.super_combo_qty)
+        grid.addWidget(spin, 2, 1)
+
+        hint = QLabel(
+            "勾选多个市场/策略时，会按“市场 × 策略”逐个打开组合申报并组合；\n"
+            "合约一 / 合约二 由运行期按持仓派生，无需在此选择。",
             self.params_frame,
-            textvariable=self.super_combo_qty,
-            width=10,
-        ).grid(row=2, column=1, sticky=tk.W, pady=5)
-
-        ttk.Label(
-            self.params_frame,
-            text=(
-                "勾选多个市场/策略时，会按“市场 × 策略”逐个打开组合申报并组合；\n"
-                "合约一 / 合约二 由运行期按持仓派生，无需在此选择。"
-            ),
-            foreground="gray",
-            justify=tk.LEFT,
-        ).grid(row=3, column=0, columnspan=2, sticky=tk.W, pady=(8, 0))
-        self.params_frame.columnconfigure(1, weight=1)
+        )
+        hint.setObjectName("hintLabel")
+        grid.addWidget(hint, 3, 0, 1, 2)
+        grid.setColumnStretch(1, 1)
 
     def _toggle_combo_checkboxes(self, target: str, value: bool) -> None:
         """全选/全不选组合申报的复选框。"""
@@ -1241,20 +1506,16 @@ class AutomationGUI:
         for var in vars_dict.values():
             var.set(value)
 
+    # ====================== 抓取自定义标准 ======================
     def _is_capture_script_selected(self) -> bool:
-        """当前选中的脚本是否为"抓取自定义标准"（按元数据标记判断，名字可随意改）"""
+        """当前选中的脚本是否为"抓取自定义标准"（按元数据标记判断）"""
         script = self._get_selected_script()
         if not script:
             return False
         return bool(script.get("capture_standard"))
 
     def _capturable_panels(self):
-        """当前客户端下可抓取的交易系统设置面板（按 clients.json 的 unsupported 动态过滤）。
-
-        面板名与 SCRIPTS_CONFIG 的菜单名一致；与 get_scripts_config 同样的过滤规则：
-        菜单名或 \\交易系统设置\\<面板名> 出现在客户端 unsupported 中即隐藏。
-        例如钱龙客户端不支持"一键炒单设置"，参数配置里便不显示该项。
-        """
+        """当前客户端下可抓取的交易系统设置面板（按 clients.json 的 unsupported 动态过滤）。"""
         client = get_client(self.client_id) if self.client_id else None
         unsupported = set((client or {}).get("unsupported", []) or [])
         out = []
@@ -1269,55 +1530,52 @@ class AutomationGUI:
     def _build_capture_params(self):
         """抓取自定义标准 - 勾选要抓取的面板（按当前客户端动态过滤不支持的面板）"""
         panels = self._capturable_panels()
+        grid = self.params_frame.layout()
 
-        # 标题行：左侧标签，右侧 全选 / 全不选
-        head = ttk.Frame(self.params_frame)
-        head.grid(row=0, column=0, columnspan=4, sticky=tk.EW, pady=(2, 8))
-        head.columnconfigure(0, weight=1)
-        ttk.Label(head, text="选择要抓取的面板:").grid(row=0, column=0, sticky=tk.W)
-        btn_row = ttk.Frame(head)
-        btn_row.grid(row=0, column=1, sticky=tk.E)
-        ttk.Button(
-            btn_row, text="全选",
-            command=lambda: self._set_capture_all(True),
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            btn_row, text="全不选",
-            command=lambda: self._set_capture_all(False),
-        ).pack(side=tk.LEFT)
+        head = QWidget(self.params_frame)
+        head_layout = QHBoxLayout(head)
+        head_layout.setContentsMargins(0, 2, 0, 8)
+        head_layout.addWidget(QLabel("选择要抓取的面板:", head))
+        head_layout.addStretch(1)
+        btn_all = QPushButton("全选", head)
+        btn_none = QPushButton("全不选", head)
+        btn_all.clicked.connect(lambda: self._set_capture_all(True))
+        btn_none.clicked.connect(lambda: self._set_capture_all(False))
+        head_layout.addWidget(btn_all)
+        head_layout.addWidget(btn_none)
+        grid.addWidget(head, 0, 0, 1, 2)
 
         if not panels:
-            ttk.Label(
-                self.params_frame,
-                text="当前客户端不支持任何可抓取的面板。",
-                foreground="gray",
-            ).grid(row=1, column=0, sticky=tk.W, pady=6, columnspan=4)
+            hint = QLabel("当前客户端不支持任何可抓取的面板。", self.params_frame)
+            hint.setObjectName("hintLabel")
+            grid.addWidget(hint, 1, 0, 1, 2)
             return
 
-        # 勾选框（每行 2 个）
         cols = 2
         for idx, name in enumerate(panels):
             var = self.capture_panels.get(name)
             if var is None:
-                var = tk.BooleanVar(value=True)
+                var = BooleanVar(value=True)
                 self.capture_panels[name] = var
-            r, c = divmod(idx, cols)
-            ttk.Checkbutton(self.params_frame, text=name, variable=var).grid(
-                row=1 + r, column=c, sticky=tk.W, padx=(0, 20), pady=3
-            )
+            check = QCheckBox(name, self.params_frame)
+            self._bind_checkbox(check, var)
+            row, col = divmod(idx, cols)
+            grid.addWidget(check, 1 + row, col)
 
-        # 操作按钮：打开标准文件夹 / 恢复默认
         checkbox_rows = (len(panels) + cols - 1) // cols
-        act_row = ttk.Frame(self.params_frame)
-        act_row.grid(row=1 + checkbox_rows, column=0, columnspan=4, sticky=tk.W, pady=(12, 0))
-        ttk.Button(
-            act_row, text="打开标准文件夹",
-            command=self._open_standard_folder,
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            act_row, text="恢复默认(删除选中面板JSON)",
-            command=self._restore_default_standards,
-        ).pack(side=tk.LEFT)
+        act_row = QWidget(self.params_frame)
+        act_layout = QHBoxLayout(act_row)
+        act_layout.setContentsMargins(0, 12, 0, 0)
+        btn_standard = QPushButton("打开标准文件夹", act_row)
+        btn_restore = QPushButton("恢复默认(删除选中面板JSON)", act_row)
+        btn_standard.clicked.connect(self._open_standard_folder)
+        btn_restore.clicked.connect(self._restore_default_standards)
+        act_layout.addWidget(btn_standard)
+        act_layout.addWidget(btn_restore)
+        act_layout.addStretch(1)
+        grid.addWidget(act_row, 1 + checkbox_rows, 0, 1, 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
 
     def _set_capture_all(self, value: bool):
         """全选 / 全不选（仅作用于当前客户端可见的面板）"""
@@ -1327,10 +1585,7 @@ class AutomationGUI:
                 var.set(value)
 
     def _open_standard_folder(self):
-        """打开当前客户端的标准目录，便于查看/手动删除 JSON。
-
-        客户端专属目录不存在时回退到标准根目录；根目录也不存在时提示尚未抓取。
-        """
+        """打开当前客户端的标准目录，便于查看/手动删除 JSON。"""
         client_dir = STANDARD_ROOT / (self.client_id or "default")
         try:
             open_path(client_dir)
@@ -1340,24 +1595,21 @@ class AutomationGUI:
         try:
             open_path(STANDARD_ROOT)
         except FileNotFoundError:
-            messagebox.showinfo("提示", "标准目录尚不存在（尚未抓取过任何自定义标准）。")
+            show_info(self, "提示", "标准目录尚不存在（尚未抓取过任何自定义标准）。")
 
     def _restore_default_standards(self):
-        """删除勾选面板在当前客户端的自定义标准 JSON，恢复到默认/兜底标准。
-
-        删除前自动备份为 .json.bak；若该面板本就无自定义 JSON，则提示已是默认状态。
-        删除后 load_standard 会回退到 default 兜底目录或脚本内嵌默认值。
-        """
+        """删除勾选面板在当前客户端的自定义标准 JSON，恢复到默认/兜底标准。"""
         selected = [
             n for n in self._capturable_panels()
             if self.capture_panels.get(n) and self.capture_panels[n].get()
         ]
         if not selected:
-            messagebox.showwarning("提示", "请先勾选要恢复默认的面板")
+            show_warning(self, "提示", "请先勾选要恢复默认的面板")
             return
         client_name = get_client_name(self.client_id)
         detail = "\n".join(f"  · {n}" for n in selected)
-        ans = messagebox.askyesno(
+        ans = ask_yes_no(
+            self,
             "确认恢复默认",
             f"将删除以下 {len(selected)} 个面板在当前客户端（{client_name}）的\n"
             f"自定义标准 JSON，恢复到默认/兜底标准：\n\n{detail}\n\n"
@@ -1374,41 +1626,40 @@ class AutomationGUI:
                     path.unlink()
                     deleted.append(name)
                 except Exception as exc:  # noqa: BLE001
-                    messagebox.showerror("错误", f"删除 {name} 标准失败: {exc}")
+                    show_error(self, "错误", f"删除 {name} 标准失败: {exc}")
         if deleted:
-            messagebox.showinfo("完成", f"已恢复默认标准：{', '.join(deleted)}")
+            show_info(self, "完成", f"已恢复默认标准：{', '.join(deleted)}")
         else:
-            messagebox.showinfo("完成", "所选面板当前没有自定义标准，已是默认状态。")
+            show_info(self, "完成", "所选面板当前没有自定义标准，已是默认状态。")
 
     def _build_export_params(self):
         """期权下单_一键导出 参数配置"""
-        # 清空旧内容
-        for widget in self.params_frame.winfo_children():
-            widget.destroy()
+        self._clear_params()
+        grid = self.params_frame.layout()
+        grid.addWidget(QLabel("导出目标:", self.params_frame), 0, 0)
+        check_pos = QCheckBox("持仓", self.params_frame)
+        self._bind_checkbox(check_pos, self.export_target_position)
+        grid.addWidget(check_pos, 0, 1)
+        check_order = QCheckBox("委托", self.params_frame)
+        self._bind_checkbox(check_order, self.export_target_order)
+        grid.addWidget(check_order, 0, 2)
 
-        # 导出目标选择
-        ttk.Label(self.params_frame, text="导出目标:").grid(row=0, column=0, sticky=tk.W, pady=5)
-        ttk.Checkbutton(self.params_frame, text="持仓", variable=self.export_target_position).grid(row=0, column=1, sticky=tk.W, padx=5)
-        ttk.Checkbutton(self.params_frame, text="委托", variable=self.export_target_order).grid(row=0, column=2, sticky=tk.W, padx=5)
+        grid.addWidget(QLabel("输出目录:", self.params_frame), 1, 0)
+        edit = self._new_line_edit(self.params_frame, self.export_output_dir)
+        grid.addWidget(edit, 1, 1)
+        btn = QPushButton("浏览", self.params_frame)
+        btn.clicked.connect(self._browse_export_dir)
+        grid.addWidget(btn, 1, 2)
 
-        # 输出目录配置
-        ttk.Label(self.params_frame, text="输出目录:").grid(row=1, column=0, sticky=tk.W, pady=5)
-        path_entry = ttk.Entry(self.params_frame, textvariable=self.export_output_dir, width=35)
-        path_entry.grid(row=1, column=1, sticky=tk.EW, pady=5)
-        ttk.Button(self.params_frame, text="浏览", command=self._browse_export_dir).grid(row=1, column=2, padx=5)
+        hint = QLabel("文件名格式: 期权下单(新)-持仓-20260629.xls", self.params_frame)
+        hint.setObjectName("hintLabel")
+        grid.addWidget(hint, 2, 0, 1, 3)
+        grid.setColumnStretch(1, 1)
 
-        # 显示文件名格式说明
-        ttk.Label(self.params_frame, text="文件名格式: 期权下单(新)-持仓-20260629.xls", foreground="gray").grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=5)
-
-        self.params_frame.columnconfigure(1, weight=1)
-
-        # 确保按钮框架可见
-        self.btn_frame.lift()
-
+    # ====================== 文件/目录选择与预览 ======================
     def _browse_path(self, var, ext):
         """浏览选择文件路径"""
         initial_dir = get_output_dir(self.user_config, self.current_category)
-        # 默认文件名：当前输入框已有值，或根据选中脚本生成
         current = var.get()
         if current and os.path.basename(current):
             initial_file = os.path.basename(current)
@@ -1419,11 +1670,13 @@ class AutomationGUI:
             else:
                 initial_file = "output" + ext
 
-        path = filedialog.asksaveasfilename(
-            initialdir=initial_dir,
-            initialfile=initial_file,
-            defaultextension=ext,
-            filetypes=[("All files", "*.*"), (f"{ext.upper()} files", f"*{ext}")]
+        path = get_save_file(
+            self,
+            "保存文件",
+            initial_dir,
+            initial_file,
+            ext,
+            [("所有文件", ["*.*"]), (f"{ext.upper()} 文件", [f"*{ext}"])],
         )
         if path:
             var.set(path)
@@ -1435,9 +1688,11 @@ class AutomationGUI:
 
     def _browse_xlsx(self):
         """选择Excel文件"""
-        path = filedialog.askopenfilename(
-            title="选择Excel配置文件",
-            filetypes=[("Excel files", "*.xlsx *.xls"), ("All files", "*.*")]
+        path = get_open_file(
+            self,
+            "选择Excel配置文件",
+            "",
+            "Excel 文件 (*.xlsx *.xls);;所有文件 (*.*)",
         )
         if path:
             self.xlsx_file.set(path)
@@ -1446,20 +1701,14 @@ class AutomationGUI:
 
     def _browse_export_dir(self):
         """选择导出目录"""
-        path = filedialog.askdirectory(
-            title="选择导出目录",
-            initialdir=self.export_output_dir.get()
-        )
+        path = get_existing_directory(self, "选择导出目录", self.export_output_dir.get())
         if path:
             self.export_output_dir.set(path)
             self._log(f"已设置导出目录: {path}")
 
     def _browse_settings_dir(self):
         """选择交易系统设置输出目录"""
-        path = filedialog.askdirectory(
-            title="选择输出目录",
-            initialdir=self.settings_output_dir.get()
-        )
+        path = get_existing_directory(self, "选择输出目录", self.settings_output_dir.get())
         if path:
             self.settings_output_dir.set(path)
             set_output_dir(self.user_config, "交易系统设置", path)
@@ -1468,98 +1717,199 @@ class AutomationGUI:
             if hasattr(self, "report_center"):
                 self.report_center.refresh_batches()
 
+    def _update_work_info(self):
+        """根据当前分类/脚本更新「执行说明」，把工作区留白变成上下文信息。"""
+        hints = {
+            "查询": "选择查询脚本后设置导出格式与输出目录。执行前请确认客户端已登录，且输出目录可写。",
+            "通知查询": "选择通知查询脚本后设置导出参数。执行前请确认客户端已登录，通知列表已加载。",
+            "下单": "请先选择 Excel 模板并确认委托数量；执行前确认客户端已登录、行情与持仓已刷新。",
+            "协议行权": "按脚本要求选择模板或查询条件；执行前确认客户端已登录且标的合约可用。",
+            "组合申报": "按脚本要求填写目标合约与数量；执行前确认客户端已登录，组合持仓已刷新。",
+            "交易系统设置": "选择检查或抓取脚本后设置输出目录；抓取自定义标准前会自动生成 .bak 备份。",
+            "超级策略": "选择标的后按提示执行；加入标的前请手动登录客户端，避免开仓失败。",
+            "结算单": "选择结算单查询脚本后设置导出目录；执行前请确认客户端已登录。",
+        }
+        name = self.current_script_name or ""
+        if "撤单" in name:
+            hint = "该功能无需 Excel 与参数，点击执行即可撤销当前全部委托。"
+        elif "一键导出" in name:
+            hint = "设置输出目录后执行，工具会把查询结果导出为 TXT/Excel，无需 Excel 模板。"
+        else:
+            hint = hints.get(
+                self.current_category,
+                "选择左侧功能与脚本后，在此查看参数并执行。执行前请确认客户端已登录。",
+            )
+        self.work_info_label.setText(hint)
+
+        script = self._get_selected_script()
+        if script:
+            self.work_info_meta.setText(
+                f"当前脚本: {script.get('name', '')}\n脚本路径: {script.get('path', '')}"
+            )
+        else:
+            self.work_info_meta.setText("当前脚本: 未选择具体脚本（当前为分类视图）")
+        self._update_work_flow()
+
+    def _update_work_flow(self):
+        """更新执行流程说明；不需要 Excel 预览的分类用它填充工作区。"""
+        name = self.current_script_name or ""
+        if "撤单" in name:
+            steps = [
+                "1. 确认客户端已登录且处于可交易时段",
+                "2. 点击“执行”撤销当前全部委托",
+                "3. 在右侧“运行日志”核对撤单结果",
+            ]
+        elif "一键导出" in name:
+            steps = [
+                "1. 勾选导出目标并设置输出目录",
+                "2. 点击“执行”生成导出文件",
+                "3. 在右侧“运行日志”确认文件路径",
+            ]
+        else:
+            flows = {
+                "查询": [
+                    "1. 选择查询脚本并设置导出格式",
+                    "2. 确认输出目录可写",
+                    "3. 点击“执行”查询并导出结果",
+                    "4. 在右侧“运行日志”查看进度",
+                ],
+                "通知查询": [
+                    "1. 选择通知查询脚本",
+                    "2. 确认客户端通知列表已加载",
+                    "3. 点击“执行”导出通知",
+                    "4. 在输出目录查看结果文件",
+                ],
+                "组合申报": [
+                    "1. 选择组合申报脚本",
+                    "2. 准备目标合约与数量",
+                    "3. 点击“执行”提交申报",
+                    "4. 在右侧日志核对结果",
+                ],
+                "交易系统设置": [
+                    "1. 选择检查或抓取脚本",
+                    "2. 设置报告输出目录",
+                    "3. 点击“执行”运行检查",
+                    "4. 在“报告中心”查看批次结果",
+                ],
+                "超级策略": [
+                    "1. 选择标的与策略脚本",
+                    "2. 如需加入标的，勾选“加入标的”",
+                    "3. 点击“执行”运行策略",
+                    "4. 在右侧日志查看开仓结果",
+                ],
+                "结算单": [
+                    "1. 选择结算单查询脚本",
+                    "2. 设置导出目录",
+                    "3. 点击“执行”生成结算单",
+                    "4. 在输出目录查看结果文件",
+                ],
+            }
+            steps = flows.get(
+                self.current_category,
+                [
+                    "1. 在左侧选择功能与脚本",
+                    "2. 按提示填写必要参数",
+                    "3. 点击“执行”运行脚本",
+                    "4. 在右侧查看日志与结果",
+                ],
+            )
+        self.work_flow_label.setText("\n".join(steps))
+
+    def _set_preview_info(self, text, tone="hint"):
+        """设置预览提示文字与语义色，避免零散 QSS。"""
+        names = {"hint": "hintLabel", "error": "errorLabel", "success": "successLabel"}
+        self.preview_info.setObjectName(names.get(tone, "hintLabel"))
+        self.preview_info.setText(text)
+        self.preview_info.style().unpolish(self.preview_info)
+        self.preview_info.style().polish(self.preview_info)
+
     def _preview_excel(self, filepath: str):
-        """读取Excel并显示到预览表格"""
+        """读取Excel并显示到 QTableView 预览模型。"""
+        if not filepath:
+            self.preview_model.set_data([], [])
+            self._set_preview_info("选择Excel文件后显示数据预览")
+            return
         if not HAS_OPENPYXL:
-            self.preview_info.config(text="未安装 openpyxl，无法预览。请运行: pip install openpyxl", foreground="red")
+            self._set_preview_info(
+                "未安装 openpyxl，无法预览。请运行: pip install openpyxl", "error"
+            )
             return
 
-        # 清空旧数据
-        self.preview_tree.delete(*self.preview_tree.get_children())
-        self.preview_tree["columns"] = ()
-
+        self.preview_model.set_data([], [])
         try:
             wb = openpyxl.load_workbook(filepath, read_only=True, data_only=True)
             ws = wb.active
-
-            # 使用 iter_rows 安全读取，避免直接访问 ws[1] 导致索引错误
             rows_iter = ws.iter_rows(values_only=True)
-
-            # 读取第一行作为表头
             try:
                 first_row = next(rows_iter)
             except StopIteration:
-                self.preview_info.config(text="Excel文件无任何数据", foreground="red")
+                self._set_preview_info("Excel文件无任何数据", "error")
                 wb.close()
                 return
 
             if not first_row or all(v is None for v in first_row):
-                self.preview_info.config(text="Excel文件无表头或为空", foreground="red")
+                self._set_preview_info("Excel文件无表头或为空", "error")
                 wb.close()
                 return
 
             headers = [str(v) if v is not None else "" for v in first_row]
-
             if all(h == "" for h in headers):
-                self.preview_info.config(text="Excel文件无表头或为空", foreground="red")
+                self._set_preview_info("Excel文件无表头或为空", "error")
                 wb.close()
                 return
 
-            # 设置列（紧凑宽度，不拉伸）
-            self.preview_tree["columns"] = headers
-            for h in headers:
-                self.preview_tree.heading(h, text=h)
-                self.preview_tree.column(h, width=64, minwidth=30, stretch=False)
-
-            # 读取数据行（最多显示50行）
-            row_count = 0
+            rows = []
             for row in ws.iter_rows(min_row=2, values_only=True):
                 if not row or all(v is None for v in row):
                     continue
                 vals = [str(v) if v is not None else "" for v in row]
-                # 补齐列数
                 while len(vals) < len(headers):
                     vals.append("")
-                self.preview_tree.insert("", tk.END, values=vals[:len(headers)])
-                row_count += 1
-                if row_count >= 50:
+                rows.append(vals[:len(headers)])
+                if len(rows) >= 50:
                     break
 
-            total_rows = sum(1 for r in ws.iter_rows(min_row=2, values_only=True) if r and any(v is not None for v in r))
-            show_note = f"（共{total_rows}行，仅显示前50行）" if total_rows > 50 else f"（共{total_rows}行）"
-            self.preview_info.config(text=f"字段: {len(headers)} 个 | 数据: {show_note}", foreground="green")
-
+            total_rows = sum(
+                1 for r in ws.iter_rows(min_row=2, values_only=True)
+                if r and any(v is not None for v in r)
+            )
+            self.preview_model.set_data(headers, rows)
+            show_note = (
+                f"（共{total_rows}行，仅显示前50行）"
+                if total_rows > 50 else f"（共{total_rows}行）"
+            )
+            self._set_preview_info(
+                f"字段: {len(headers)} 个 | 数据: {show_note}", "success"
+            )
             wb.close()
-
         except Exception as e:
-            self.preview_info.config(text=f"读取失败: {e}", foreground="red")
+            self._set_preview_info(f"读取失败: {e}", "error")
             self._log(f"[预览] Excel读取失败: {e}")
 
     def _update_preview_visibility(self, show):
-        """显示/隐藏数据预览面板。
-
-        隐藏时同时清空已加载的预览数据与 Excel 文件选择，
-        避免切换到其它脚本（如查询）时残留旧数据预览。
-        """
+        """显示/隐藏数据预览面板；隐藏时改显执行流程并清空 Excel 选择。"""
+        show = bool(show)
+        self.preview_frame.setVisible(show)
+        self.work_flow_frame.setVisible(not show)
         if show:
-            self.preview_frame.pack(fill=tk.X, pady=(0, 10))
             return
-        # 隐藏面板并清空残留数据，防止切回其它脚本后旧预览仍可见
-        self.preview_frame.pack_forget()
-        self.preview_tree.delete(*self.preview_tree.get_children())
-        self.preview_tree["columns"] = ()
-        self.preview_info.config(text="选择Excel文件后显示数据预览", foreground="gray")
+        self.preview_model.set_data([], [])
+        self._set_preview_info("选择Excel文件后显示数据预览")
         self.xlsx_file.set("")
 
     def _get_selected_script(self):
         """获取选中的脚本（仅当树中选中具体脚本节点时返回）"""
-        sel = self.script_tree.selection()
-        if not sel:
+        item = self.script_tree.currentItem()
+        if item is None:
             return None
-        item = self.tree_script_map.get(sel[0])
-        return item["script"] if item else None
+        tree_item = self.tree_script_map.get(self._item_iid(item))
+        return tree_item["script"] if tree_item else None
 
-    # ====================== 脚本列表 -> 任务队列 拖拽 ======================
+    # ====================== 脚本树 -> 任务队列 拖拽 ======================
+    def _tree_hit_iid(self, pos):
+        item = self.script_tree.itemAt(pos)
+        return item, self._item_iid(item)
+
     def _on_list_drag_start(self, event):
         """从树中开始拖拽（记录待拖出的脚本、分类或一级模块）"""
         self._drag_script = None
@@ -1568,64 +1918,68 @@ class AutomationGUI:
         self._drag_active = False
         self._drag_occurred = False
         self._drag_iid = None
+        self._press_open_state = None
         self._suppress_next_release = False
         if self.task_center is None or self.task_center.is_running:
             return
-        iid = self.script_tree.identify_row(event.y)
+        pos = self._event_pos(event)
+        item, iid = self._tree_hit_iid(pos)
         if not iid:
             return
         self._drag_iid = iid
-        # 记录按下时的展开状态：点在展开指示器（+/− 小方框）上时，Treeview
-        # 类默认绑定会在按下阶段先行翻转；释放时据此判断是否已翻转过，
-        # 避免释放时再翻一次导致“点展开箭头没反应”的双重翻转。
-        self._press_open_state = self.script_tree.item(iid, "open")
-        # 一级模块（iid 形如 module::行情交易）：落点时加入模块下全部可用分类。
+        # 记录按下时的展开状态：点在展开指示器上时 Qt 默认已翻转，
+        # 释放时据此判断是否已翻转过，避免展开/折叠被处理两次。
+        self._press_open_state = item.isExpanded()
         if iid.startswith("module::"):
             module = iid.split("::", 1)[1]
             if module in MODULE_GROUPS:
                 self._drag_module = module
-                self._drag_start_y = event.y
+                self._drag_start_y = pos.y()
             return
-        # 拖拽分类根节点（iid 形如 cat::查询）：记录分类名，落点时加入其下全部脚本
         if iid.startswith("cat::"):
             self._drag_category = iid.split("::", 1)[1]
-            self._drag_start_y = event.y
+            self._drag_start_y = pos.y()
             return
-        if iid not in self.tree_script_map:
+        tree_item = self.tree_script_map.get(iid)
+        if tree_item is None:
             return
-        item = self.tree_script_map[iid]
-        self._drag_script = dict(item["script"])
-        self._drag_script["category"] = item["category"]
-        self._drag_start_y = event.y
+        self._drag_script = dict(tree_item["script"])
+        self._drag_script["category"] = tree_item["category"]
+        self._drag_start_y = pos.y()
+
+    def _drop_viewport_pos(self, event):
+        """把全局鼠标位置映射到任务中心树的 viewport 坐标系。"""
+        tc = self.task_center
+        if tc is None:
+            return None, None
+        viewport = tc.tree.viewport()
+        local = viewport.mapFromGlobal(self._event_global_pos(event))
+        return local, viewport.rect().contains(local)
 
     def _on_list_drag_motion(self, event):
-        """拖动过程中：超过阈值视为拖拽；拖入默认追加到队列末尾，指示线固定在末尾显示"""
+        """拖动过程中：超过阈值视为拖拽；拖入默认追加到队列末尾。"""
         if (self._drag_script is None and self._drag_category is None
                 and self._drag_module is None):
             return
-        if abs(event.y - self._drag_start_y) < 6:
+        pos = self._event_pos(event)
+        if abs(pos.y() - self._drag_start_y) < 6:
             return
         self._drag_active = True
         self._drag_occurred = True
         tc = self.task_center
         if tc is None:
             return
-        tree = tc.tree
-        rx, ry = tree.winfo_rootx(), tree.winfo_rooty()
-        if rx <= event.x_root <= rx + tree.winfo_width() and ry <= event.y_root <= ry + tree.winfo_height():
-            tc._update_drop_indicator(event.y_root - ry, at_end=True)
+        local, inside = self._drop_viewport_pos(event)
+        if inside:
+            viewport = tc.tree.viewport()
+            tc._update_drop_indicator(local.y() + viewport.pos().y(), at_end=True)
         else:
             tc._hide_drop_indicator()
 
     def _on_list_drag_end(self, event):
         """列表框内释放：若不在队列上方则取消拖拽状态"""
         tc = self.task_center
-        over_tree = False
-        if tc is not None:
-            tree = tc.tree
-            rx, ry = tree.winfo_rootx(), tree.winfo_rooty()
-            over_tree = (rx <= event.x_root <= rx + tree.winfo_width()
-                         and ry <= event.y_root <= ry + tree.winfo_height())
+        _local, over_tree = self._drop_viewport_pos(event)
         if not over_tree:
             self._drag_script = None
             self._drag_category = None
@@ -1652,85 +2006,95 @@ class AutomationGUI:
             return
         if tc.is_running:
             return
-        tree = tc.tree
-        rx, ry = tree.winfo_rootx(), tree.winfo_rooty()
-        if rx <= event.x_root <= rx + tree.winfo_width() and ry <= event.y_root <= ry + tree.winfo_height():
+        local, inside = self._drop_viewport_pos(event)
+        if inside:
+            tree_y = local.y()  # task_center.tree.viewport() 坐标系
             if module:
-                tc.add_module_from_drop(module, event.y_root - ry)
+                tc.add_module_from_drop(module, tree_y)
             elif category:
-                tc.add_category_from_drop(category, event.y_root - ry)
+                tc.add_category_from_drop(category, tree_y)
             elif script is not None:
-                tc.add_script_from_drop(script, event.y_root - ry)
+                tc.add_script_from_drop(script, tree_y)
 
     def _on_tree_release(self, event):
-        """鼠标抬起时展开/折叠分类节点
-
-        仅在「本次按下没有发生拖拽」时切换展开状态，
-        避免从脚本列表拖拽到任务队列时误触发展开/折叠。
-        """
+        """鼠标抬起时展开/折叠分类节点；拖拽中不切换。"""
         if getattr(self, "_drag_occurred", False):
             self._drag_occurred = False
             return
-        # 用按下时记录的节点（而非释放时重新识别），避免切换分类触发预览面板
-        # 收起导致布局回流、释放坐标错位而无法展开节点。
         iid = getattr(self, "_drag_iid", None)
         if not iid or not iid.startswith(("cat::", "module::")):
             return
-        # 按下时点在展开指示器上：Treeview 默认绑定已翻转过展开状态，
-        # 此处若再翻转等于两次抵消（表现为点箭头无法展开），直接跳过。
+        item = self._find_tree_item(iid)
+        if item is None:
+            return
         press_open = getattr(self, "_press_open_state", None)
-        if press_open is not None and self.script_tree.item(iid, "open") != press_open:
+        if press_open is not None and item.isExpanded() != press_open:
+            # Qt 默认绑定（点展开箭头）已经翻转过，不再重复切换
             self._press_open_state = None
             return
         self._press_open_state = None
-        # 仅当抬起位置就是当前选中的分类节点时才切换
-        sel = self.script_tree.selection()
-        if not sel or sel[0] != iid:
+        current_iid = self._item_iid(self.script_tree.currentItem())
+        if current_iid != iid:
             return
-        # 双击根节点时，第二次按下会触发 <Double-Button-1> 并标记抑制，
-        # 此处跳过本次翻转，使双击等价于单击一次（避免两次翻转互相抵消）。
         if getattr(self, "_suppress_next_release", False):
             self._suppress_next_release = False
             return
-        self.script_tree.item(iid, open=not self.script_tree.item(iid, "open"))
-        # 展开/折叠后确保当前节点在视口中可见（idle 队列处理避免布局未稳定）
-        self.script_tree.update_idletasks()
-        self.script_tree.after_idle(lambda i=iid: self.script_tree.see(i))
-        self.script_tree.after(80, lambda i=iid: self.script_tree.see(i))
+        item.setExpanded(not item.isExpanded())
+        self.script_tree.scrollToItem(item)
+        QTimer.singleShot(80, lambda i=item: self.script_tree.scrollToItem(i))
 
+    def eventFilter(self, obj, event):
+        """应用级事件过滤：脚本树拖拽 + 全局鼠标释放落点判定。"""
+        try:
+            script_viewport = self.script_tree.viewport()
+        except AttributeError:
+            script_viewport = None
+        on_script_tree = obj is self.script_tree or (
+            script_viewport is not None and obj is script_viewport
+        )
+        if on_script_tree:
+            if event.type() == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._on_list_drag_start(event)
+            elif event.type() == QEvent.Type.MouseMove and event.buttons() & Qt.MouseButton.LeftButton:
+                self._on_list_drag_motion(event)
+            elif event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                self._on_list_drag_end(event)
+                self._on_tree_release(event)
+        if event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._on_global_drop(event)
+        return False
+
+    # ====================== 执行编排 ======================
     def _execute_script(self):
         """执行脚本"""
         if self.is_running:
-            messagebox.showwarning("提示", "有脚本正在运行中，请先停止")
+            show_warning(self, "提示", "有脚本正在运行中，请先停止")
             return
         if self._task_mode:
-            messagebox.showwarning("提示", "任务中心正在顺序执行中，请先停止")
+            show_warning(self, "提示", "任务中心正在顺序执行中，请先停止")
             return
 
         script = self._get_selected_script()
         if not script:
-            messagebox.showwarning("提示", "请先选择一个脚本")
+            show_warning(self, "提示", "请先选择一个脚本")
             return
 
         if not os.path.exists(script["path"]):
-            messagebox.showerror("错误", f"脚本文件不存在:\n{script['path']}")
+            show_error(self, "错误", f"脚本文件不存在:\n{script['path']}")
             return
 
-        # Excel 驱动类脚本需要检查Excel文件（期权下单_一键导出和全选撤单除外）
         order_script_name = get_script_filename(script["name"])
         if script_needs_excel(self.current_category, script["name"]) and not self.xlsx_file.get():
-            messagebox.showwarning("提示", "请先选择Excel配置文件")
+            show_warning(self, "提示", "请先选择Excel配置文件")
             return
 
-        # 抓取自定义标准需要至少勾选一个面板
         if self.current_category == "交易系统设置" and self._is_capture_script_selected():
             selected_panels = [n for n in self._capturable_panels()
                                if self.capture_panels.get(n) and self.capture_panels[n].get()]
             if not selected_panels:
-                messagebox.showwarning("提示", "请至少勾选一个要抓取的面板")
+                show_warning(self, "提示", "请至少勾选一个要抓取的面板")
                 return
 
-        # 期权下单_一键导出需要检查导出目标
         export_targets = []
         if order_script_name == "期权下单_一键导出":
             if self.export_target_position.get():
@@ -1738,30 +2102,24 @@ class AutomationGUI:
             if self.export_target_order.get():
                 export_targets.append("委托")
             if not export_targets:
-                messagebox.showwarning("提示", "请至少选择一个导出目标（持仓或委托）")
+                show_warning(self, "提示", "请至少选择一个导出目标（持仓或委托）")
                 return
 
         # 保存当前配置
         self.user_config["export_format"] = self.export_format.get()
         self.user_config["auto_open"] = self.auto_open.get()
         self.user_config["super_add_underlying"] = self.super_add_underlying.get()
-        self.user_config["super_strategy_underlying"] = (
-            self.super_strategy_underlying.get()
-        )
+        self.user_config["super_strategy_underlying"] = self.super_strategy_underlying.get()
         if self.current_category == "交易系统设置":
             set_output_dir(self.user_config, "交易系统设置", self.settings_output_dir.get())
         save_user_config(self.user_config)
 
-        # 确保路径已设置
         if self.current_category in ("查询", "通知查询", "结算单") and not self.txt_path.get():
             self._update_paths_for_selected_script()
 
-        # 收集运行时参数，构造任务
         params = self.collect_params(export_targets)
         if self.current_category == "交易系统设置":
             if self._is_capture_script_selected():
-                # 抓取自定义标准是只读采集，不产生比对差异，
-                # 不创建报告中心批次，运行结果也不在报告中心显示。
                 self._single_settings_batch = None
             else:
                 batch_item = {
@@ -1776,15 +2134,15 @@ class AutomationGUI:
                         "单独运行", [batch_item]
                     )
                 except OSError as exc:
-                    messagebox.showerror("报告中心", f"无法创建报告批次:\n{exc}")
+                    show_error(self, "报告中心", f"无法创建报告批次:\n{exc}")
                     return
                 params.update(batch_item.get("_settings_runtime", {}))
                 self._single_stop_requested = False
         task = Task(script, self.current_category, params)
 
         self.is_running = True
-        self.execute_btn.config(state=tk.DISABLED)
-        self.stop_btn.config(state=tk.NORMAL)
+        self.execute_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
 
         self._set_status(f"正在运行: {script['name']}", running=True)
 
@@ -1792,18 +2150,7 @@ class AutomationGUI:
         self._log(f"开始执行: {script['name']}")
         self._log(f"脚本路径: {script['path']}")
 
-        # 打印参数
-        if self.current_category == "查询":
-            self._log(f"导出格式: {self.export_format.get().upper()}")
-            self._log(f"自动打开: {'是' if self.auto_open.get() else '否'}")
-            self._log(f"TXT路径: {self.txt_path.get()}")
-            self._log(f"XLS路径: {self.xls_path.get()}")
-        elif self.current_category == "通知查询":
-            self._log(f"导出格式: {self.export_format.get().upper()}")
-            self._log(f"自动打开: {'是' if self.auto_open.get() else '否'}")
-            self._log(f"TXT路径: {self.txt_path.get()}")
-            self._log(f"XLS路径: {self.xls_path.get()}")
-        elif self.current_category == "结算单":
+        if self.current_category in ("查询", "通知查询", "结算单"):
             self._log(f"导出格式: {self.export_format.get().upper()}")
             self._log(f"自动打开: {'是' if self.auto_open.get() else '否'}")
             self._log(f"TXT路径: {self.txt_path.get()}")
@@ -1840,9 +2187,7 @@ class AutomationGUI:
                 self._log("合约一/合约二: 运行期按持仓派生")
             else:
                 self._log(f"超级策略标的: {self.super_strategy_underlying.get()}")
-                self._log(
-                    f"加入标的: {'是' if self.super_add_underlying.get() else '否'}"
-                )
+                self._log(f"加入标的: {'是' if self.super_add_underlying.get() else '否'}")
                 self._log("下单动作: 一键开仓")
 
         self._log(f"{'='*60}")
@@ -1850,7 +2195,7 @@ class AutomationGUI:
 
         # 交给执行引擎在后台线程运行
         self._current_record_id = self.history.add_record(script["name"], self.current_category)
-        self.history_panel.reset_page()  # 新任务置顶，回到第 1 页并刷新
+        self.history_panel.reset_page()
         self.runner.run(task)
 
     def collect_params(self, export_targets=None):
@@ -1881,13 +2226,8 @@ class AutomationGUI:
         }
 
     def make_task_params(self, script, category):
-        """为指定脚本生成任务参数快照（路径按脚本自身名称分别生成默认路径）
-
-        用于批量加入整分类时，让每个脚本携带各自的默认输出路径，
-        而非共享拖拽瞬间的同一份界面参数。
-        """
+        """为指定脚本生成任务参数快照（路径按脚本自身名称分别生成默认路径）"""
         params = self.collect_params()
-        # 查询类 / 结算单 / 组合申报中的查询脚本：输出路径按脚本名称分别生成
         if category in ("查询", "通知查询", "结算单"):
             output_dir = get_output_dir(self.user_config, category)
             filename = get_script_filename(script["name"])
@@ -1900,14 +2240,18 @@ class AutomationGUI:
             params["xls_path"] = os.path.join(output_dir, f"{filename}.xls")
         return params
 
-    # ====================== 客户端切换（多客户端支持） ======================
+    # ====================== 客户端切换 ======================
     def _update_title(self):
         """根据当前客户端更新窗口标题"""
-        self.root.title(f"{get_client_name(self.client_id)} - GUI自动化工具")
+        self.setWindowTitle(f"{get_client_name(self.client_id)} - 钱龙期权自动化工具")
 
-    def _on_client_change(self, event=None):
+    def _on_client_change(self, name=None):
         """下拉切换客户端：持久化配置并刷新当前分类脚本列表"""
-        name = self.client_var.get()
+        if name is None:
+            name = self.client_var.get()
+        if not name:
+            return
+        self.client_var.set(name)
         cid = next((c for c in get_client_ids() if get_client_name(c) == name), None)
         if not cid or cid == self.client_id:
             return
@@ -1917,7 +2261,6 @@ class AutomationGUI:
         self._update_title()
         self._log(f"[配置] 已切换客户端: {name}")
         self.logger.info(f"切换客户端: {cid}")
-        # 重建树（应用 unsupported 过滤），并复位到有效分类
         self._build_script_tree()
         supported = [c for c in CATEGORIES if get_scripts_config(self.client_id).get(c)]
         if self.current_category not in supported:
@@ -1926,21 +2269,20 @@ class AutomationGUI:
             self._select_category(self.current_category)
         if hasattr(self, "report_center"):
             self.report_center.refresh_batches()
-        # 任务中心编队按客户端过滤：切换客户端后刷新编队下拉（复位到「自定义队列」）
         if self.task_center is not None:
             self.task_center._refresh_group_combo()
 
     def show_report_center(self, auto_clear=True):
         """切换到交易系统设置报告中心标签页。
 
-        面板仅在软件打开时清空一次（见 SettingsReportPanel.__init__ 的
-        refresh_batches），切换标签页不再清空，以保留用户正在查看的批次结果。
         auto_clear 仅保留作兼容参数，已无实际清空作用。
         """
         if not hasattr(self, "_report_frame"):
             return
         if "报告中心" in self._right_tabs:
-            self.right_notebook.select(self._report_frame)
+            index = self.right_notebook.indexOf(self._report_frame)
+            if index >= 0:
+                self.right_notebook.setCurrentIndex(index)
         else:
             self._log("[提示] 报告中心标签页已在「设置 → 右侧标签页」中隐藏，本次不跳转")
 
@@ -1994,10 +2336,7 @@ class AutomationGUI:
             for item in task_records
             if item.get("category") == "交易系统设置"
         ]
-        batch_status = (
-            BATCH_STOPPED if stopped
-            else BATCH_COMPLETED
-        )
+        batch_status = BATCH_STOPPED if stopped else BATCH_COMPLETED
         try:
             summary = generate_batch_reports(
                 run_id=context["run_id"],
@@ -2036,9 +2375,8 @@ class AutomationGUI:
         """由任务中心调用：进入顺序执行模式并启动首个任务"""
         self._task_mode = True
         self.task_center = task_center
-        # 禁用主窗口执行/停止按钮，避免与任务中心冲突
-        self.execute_btn.config(state=tk.DISABLED)
-        self.stop_btn.config(state=tk.DISABLED)
+        self.execute_btn.setEnabled(False)
+        self.stop_btn.setEnabled(False)
         task_center.run_next()
 
     def stop_task_center(self):
@@ -2047,18 +2385,13 @@ class AutomationGUI:
             self._log("\n[任务中心] 正在终止当前子进程...")
             self.logger.info("任务中心 - 用户手动停止")
             self.runner.stop()
-        # 子进程结束后会触发回调，task_center 据此进入停止收尾流程
 
     def execute_task_item(self, item, record_id, next_category=""):
-        """由任务中心调用：执行队列中的单个任务项（带参数快照）
-
-        next_category: 下一个任务的分类，传给脚本用于决定交易系统设置窗口是否保留。
-        """
+        """由任务中心调用：执行队列中的单个任务项（带参数快照）"""
         script = {"name": item["script_name"], "path": item["script_path"],
                   "query_key": item.get("query_key", "")}
         params = dict(item["params"])
         params.update(item.get("_settings_runtime", {}))
-        # 倒计时属运行期全局设置：始终用 GUI 当前值，避免沿用加入队列时的旧快照
         params["countdown_sec"] = int(self.countdown_sec.get())
         task = Task(script, item["category"], params, next_category=next_category)
         self.runner.run(task)
@@ -2087,73 +2420,49 @@ class AutomationGUI:
     # ====================== 运行日志搜索 ======================
     def _log_search_find(self, forward=True):
         """在运行日志中搜索/定位关键字；搜索时自动暂停跟随滚动"""
-        pattern = self.log_search_var.get()
-        total, idx = self.log_text.search_find(pattern, forward=forward)
-        if total:
-            self.log_search_info.config(text=f"{idx}/{total}")
-        elif pattern:
-            self.log_search_info.config(text="无匹配")
-        else:
-            self.log_search_info.config(text="0/0")
-        if pattern:
-            # 搜索时暂停自动滚动，避免新日志把视口拉走；清除/取消跟随再恢复
-            self.log_autoscroll_var.set(False)
-            self.log_text.set_auto_scroll(False)
+        self.log_panel.find_log(forward=forward)
 
     def _log_search_clear(self, restore_scroll=True):
-        """清除搜索：清空输入与高亮，计数归零。
-
-        restore_scroll=True 恢复自动滚动并立即滚到底（主动清除时）；
-        False 仅恢复跟随标志、保持当前视口位置（删空搜索文字时）。
-        """
-        self.log_search_var.set("")
-        self.log_text.clear_search()
-        self.log_search_info.config(text="0/0")
-        self.log_autoscroll_var.set(True)
-        self.log_text.set_auto_scroll(True, jump_to_end=restore_scroll)
+        """清除搜索：清空输入与高亮，计数归零。"""
+        self.log_panel._clear_search(restore_scroll=restore_scroll)
 
     def _on_log_search_key_release(self, event=None):
-        """搜索框文字删空时自动清除搜索状态（高亮/计数/恢复跟随滚动），
-        但保持当前视口位置，不跳到底部。"""
-        if not self.log_search_var.get():
+        """搜索框文字删空时自动清除搜索状态。"""
+        if not self.log_panel.search_edit.text():
             self._log_search_clear(restore_scroll=False)
 
     def _on_log_autoscroll_toggle(self):
         """跟随滚动开关"""
-        self.log_text.set_auto_scroll(self.log_autoscroll_var.get())
+        self.log_panel.log_edit.set_auto_scroll(
+            self.log_panel.auto_scroll_check.isChecked()
+        )
 
     def _clear_log(self):
         """清空日志"""
-        self.log_text.config(state=tk.NORMAL)
-        self.log_text.delete(1.0, tk.END)
-        self.log_text.config(state=tk.DISABLED)
-        self.log_text.clear_search()
-        if hasattr(self, "log_search_info"):
-            self.log_search_info.config(text="0/0")
+        self.log_panel.clear_log()
 
     def _open_log_dir(self):
         """打开日志目录"""
         try:
             open_path(self.log_dir)
         except OSError as exc:
-            messagebox.showerror("打开失败", str(exc))
+            show_error(self, "打开失败", str(exc))
 
     def _open_data_dir(self):
         """打开数据目录"""
         try:
             open_path(self.data_dir)
         except OSError as exc:
-            messagebox.showerror("打开失败", str(exc))
+            show_error(self, "打开失败", str(exc))
 
-    # ====================== 执行结果回调（运行在 runner 线程，统一切回主线程更新 UI） ======================
+    # ====================== 执行结果回调（runner 线程，统一切回 UI 线程） ======================
     def _on_run_finish(self, return_code, elapsed, task):
         login_message = getattr(task, "login_required_message", "")
         trading_time_message = getattr(task, "trading_time_message", "")
-        # 任务中心顺序执行模式：回调转交任务中心处理
         if self._task_mode:
             def _tc_finish():
                 self.task_center.on_finish(return_code, elapsed, task)
-            self.root.after(0, _tc_finish)
+            ui_call(_tc_finish)
             return
 
         def _apply():
@@ -2201,14 +2510,13 @@ class AutomationGUI:
                 self._single_stop_requested = False
 
             self._reset_running_state()
-        self.root.after(0, _apply)
+        ui_call(_apply)
 
     def _on_run_error(self, exc, task):
-        # 任务中心顺序执行模式：回调转交任务中心处理
         if self._task_mode:
             def _tc_error():
                 self.task_center.on_error(exc, task)
-            self.root.after(0, _tc_error)
+            ui_call(_tc_error)
             return
 
         def _apply():
@@ -2245,55 +2553,57 @@ class AutomationGUI:
                 self._single_stop_requested = False
 
             self._reset_running_state()
-        self.root.after(0, _apply)
+        ui_call(_apply)
 
     def _reset_running_state(self):
         """执行结束后复位运行状态与按钮"""
         self.is_running = False
-        self.execute_btn.config(state=tk.NORMAL)
-        self.stop_btn.config(state=tk.DISABLED)
+        self.execute_btn.setEnabled(True)
+        self.stop_btn.setEnabled(False)
 
     # ====================== 状态栏 ======================
     def _set_status(self, text, running=False):
         """设置状态栏（线程安全，可在子线程调用）"""
-        self.root.after(0, self._apply_status, text, running)
+        ui_call(self._apply_status, text, running)
 
     def _apply_status(self, text, running):
         """在主线程更新状态栏"""
-        self.status_label.config(text=text)
+        self.status_label.setText(text)
         if running:
             self._status_running = True
             self.task_start_time = time.time()
             self._tick_timer()
         else:
             self._status_running = False
-            self.time_label.config(text="")
+            self.time_label.setText("")
 
     def _tick_timer(self):
-        """定时刷新运行时间"""
+        """定时刷新运行时间（QTimer 200ms）"""
         if not self._status_running:
             return
         elapsed = time.time() - self.task_start_time
-        self.time_label.config(text=f"运行时间: {elapsed:.1f}s")
-        self.root.after(200, self._tick_timer)
+        self.time_label.setText(f"运行时间: {elapsed:.1f}s")
+
+    # ====================== 设置项 ======================
+    def _set_log_level(self, value):
+        self.log_level.set(value)
+        self._on_log_level_change()
 
     def _on_log_level_change(self):
         """切换日志级别并持久化"""
         self.user_config["log_level"] = self.log_level.get()
         save_user_config(self.user_config)
-        self.level_label.config(text=f"日志: {self.log_level.get()}")
+        self.level_label.setText(f"日志: {self.log_level.get()}")
+        for level, action in getattr(self, "_level_actions", {}).items():
+            action.setChecked(level == self.log_level.get())
         self._log(f"日志级别已切换为: {self.log_level.get()}")
         self.logger.info(f"日志级别切换为: {self.log_level.get()}")
 
     def _set_countdown_sec(self):
-        """设置脚本开头的操作倒计时秒数（0=不等待），持久化到用户配置。
-
-        该值经 collect_params 快照进任务，再通过 GUI_COUNTDOWN 传给所有脚本。
-        独立运行时设置 0 即完全跳过倒计时；保留 3 秒适合手动切窗的场景。
-        """
+        """设置脚本开头的操作倒计时秒数（0=不等待），持久化到用户配置。"""
         current = int(self.countdown_sec.get())
         s = ask_string(
-            self.root,
+            self,
             "操作倒计时",
             "每个脚本开始前的等待秒数（0 表示不等待，默认 3）:",
             initialvalue=str(current),
@@ -2302,7 +2612,7 @@ class AutomationGUI:
             return
         s = s.strip()
         if not s.isdigit():
-            messagebox.showwarning("操作倒计时", "请输入非负整数秒数（如 0、1、3）")
+            show_warning(self, "操作倒计时", "请输入非负整数秒数（如 0、1、3）")
             return
         val = int(s)
         self.countdown_sec.set(val)
@@ -2313,4 +2623,4 @@ class AutomationGUI:
 
     def _log(self, message):
         """输出日志（带颜色区分，线程安全）"""
-        self.root.after(0, self.log_text.append, message)
+        ui_call(self.log_panel.append, message)
