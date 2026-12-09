@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QMainWindow,
+    QMenuBar,
     QPushButton,
     QRadioButton,
     QSpinBox,
@@ -647,11 +648,27 @@ class AutomationGUI(QMainWindow):
 
     # ====================== 主界面构建 ======================
     def _build_ui(self):
-        """构建界面：菜单栏 + 左右分栏 + 底部状态栏。"""
-        # ---------- 菜单栏 ----------
-        menubar = self.menuBar()
+        """构建界面：顶栏（菜单 + 客户端）+ 左右分栏 + 底部状态栏。"""
+        # ---------- 中央区域 ----------
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 8, 12, 6)
+        root.setSpacing(6)
 
-        tool_menu = menubar.addMenu("工具")
+        # ---------- 顶栏：菜单与客户端选择合并为一行 ----------
+        top_bar = QFrame(central)
+        top_bar.setObjectName("topBar")
+        top_layout = QHBoxLayout(top_bar)
+        top_layout.setContentsMargins(8, 3, 8, 3)
+        top_layout.setSpacing(6)
+
+        menu_bar = QMenuBar(top_bar)
+        menu_bar.setObjectName("topMenuBar")
+        # 菜单栏默认垂直策略为 Minimum，会被布局拉高而菜单项仍顶对齐，
+        # 导致「工具/设置」文字比下拉框文字偏高；改为固定高度并垂直居中。
+        menu_bar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        tool_menu = menu_bar.addMenu("工具")
         act_log_dir = QAction("打开日志目录", self)
         act_data_dir = QAction("打开数据目录", self)
         act_clear_history = QAction("清空任务历史", self)
@@ -671,7 +688,7 @@ class AutomationGUI(QMainWindow):
         tool_menu.addSeparator()
         tool_menu.addAction(act_quit)
 
-        settings_menu = menubar.addMenu("设置")
+        settings_menu = menu_bar.addMenu("设置")
         level_group = QActionGroup(self)
         level_group.setExclusive(True)
         act_detailed = QAction("详细日志", self)
@@ -692,29 +709,19 @@ class AutomationGUI(QMainWindow):
         act_countdown = QAction("操作倒计时（秒）…", self)
         act_countdown.triggered.connect(self._set_countdown_sec)
         settings_menu.addAction(act_countdown)
-
-        # ---------- 中央区域 ----------
-        central = QWidget(self)
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(12, 8, 12, 6)
-        root.setSpacing(6)
-
-        # 顶部：仅保留客户端选择，避免重复品牌标识
-        top_bar = QFrame(central)
-        top_bar.setObjectName("topBar")
-        top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(8, 6, 8, 6)
-        top_layout.setSpacing(10)
-        top_layout.addStretch(1)
-        top_layout.addWidget(QLabel("客户端", top_bar))
+        client_label = QLabel("客户端", top_bar)
+        top_layout.addWidget(client_label)
         self.client_combo = QComboBox(top_bar)
         self.client_combo.setObjectName("clientCombo")
-        self.client_combo.setMinimumWidth(180)
+        self.client_combo.setMinimumWidth(170)
+        self.client_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         client_names = [get_client_name(cid) for cid in get_client_ids()]
         self.client_combo.addItems(client_names)
         self.client_combo.setCurrentText(self.client_var.get())
         top_layout.addWidget(self.client_combo)
+
+        top_layout.addStretch(1)
+        top_layout.addWidget(menu_bar, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addWidget(top_bar)
 
         # 三栏：功能导航 | 参数工作区 | 任务与日志
@@ -2242,8 +2249,8 @@ class AutomationGUI(QMainWindow):
 
     # ====================== 客户端切换 ======================
     def _update_title(self):
-        """根据当前客户端更新窗口标题"""
-        self.setWindowTitle(f"{get_client_name(self.client_id)} - 钱龙期权自动化工具")
+        """窗口标题保持简洁；当前客户端由顶栏下拉框呈现。"""
+        self.setWindowTitle("钱龙期权自动化工具")
 
     def _on_client_change(self, name=None):
         """下拉切换客户端：持久化配置并刷新当前分类脚本列表"""

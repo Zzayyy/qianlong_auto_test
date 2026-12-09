@@ -83,6 +83,20 @@ QMenuBar::item:selected, QMenuBar::item:pressed {
     background: $accent_soft;
     color: $accent;
 }
+QMenuBar#topMenuBar {
+    background: transparent;
+    border: none;
+    padding: 0px;
+}
+QMenuBar#topMenuBar::item {
+    background: transparent;
+    padding: 7px 10px;
+    border-radius: 4px;
+}
+QMenuBar#topMenuBar::item:selected, QMenuBar#topMenuBar::item:pressed {
+    background: #eef2f7;
+    color: $text;
+}
 QMenu {
     background: $surface;
     border: 1px solid $border;
